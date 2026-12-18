@@ -1,3 +1,4 @@
-# HF Downloader v2 package.
+# -*- coding: utf-8 -*-
+"""HF Downloader v2 package."""
 
 __version__ = "2.0.0"
