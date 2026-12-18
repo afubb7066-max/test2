@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.hfd_tmp/
+build/
+dist/
+*.spec
+logs/
+*.log
+.env
+portable.flag
