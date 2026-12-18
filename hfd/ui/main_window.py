@@ -284,7 +284,7 @@ class MainWindow(QMainWindow):
         text = self.link_input.toPlainText()
         parsed, invalid = linkparse.parse_links_multiline(text)
         if not parsed and invalid:
-            msg = i18n.tr("fetch_error") + "\n" + "\n".join(
+            msg = i18n.tr("fetch_error") + ":\n" + "\n".join(
                 f"{ln} — {why}" for ln, why in invalid[:6])
             self.info_bar.setText(msg)
             return
@@ -295,7 +295,7 @@ class MainWindow(QMainWindow):
         self.btn_fetch.setEnabled(False)
         self.btn_fetch.setText(i18n.tr("fetching"))
         if invalid:
-            self.info_bar.setText(i18n.tr("invalid_lines") + "\n" +
+            self.info_bar.setText(i18n.tr("invalid_lines") + ":\n" +
                                   "\n".join(invalid[0][0] for _ in [0]))
 
         def worker():
