@@ -1,0 +1,183 @@
+# -*- coding: utf-8 -*-
+"""
+Configuration and application directories.
+
+Fix #1: settings must NEVER live next to __file__ (PyInstaller --onefile
+unpacks to a temp dir that is wiped on exit). Priority:
+  1. portable mode: HFD_PORTABLE=1 env var, or a `portable.flag` file next
+     to the executable -> settings live next to the exe
+  2. Windows: %APPDATA%\\HFDownloader
+  3. Linux/macOS: ~/.config/hfdownloader
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+APP_NAME = "HFDownloader"
+CONFIG_VERSION = 2
+
+DEFAULTS = {
+    # general
+    "language": "fa",
+    "output_dir": os.path.join(os.path.expanduser("~"), "HF-Models"),
+    "folder_template": "{owner}/{repo}",       # or "{repo}" or "{owner}/{repo}@{revision}"
+    "auto_start_queue": False,                  # fix #4: never auto-start unless asked
+    "existing_policy": "rename_old",            # ask | overwrite | rename_old | skip (fix #5)
+    # network
+    "hf_endpoint": "https://huggingface.co",
+    "proxy": "",
+    "max_connections": 12,                      # global cap (fix #9)
+    "parallel_files": 3,                        # files downloaded concurrently (fix #9)
+    "max_parallel_tasks": 2,
+    "chunks_per_file": 4,
+    "chunk_size_mb": 32,                        # fix #7: 32 MiB, configurable
+    "speed_limit_mbps": 0,                      # 0 = unlimited
+    "verify_sha256": True,
+    "save_link_file": True,                     # <model>/huggingface-link.txt
+    # selection defaults
+    "auto_select_mmproj": True,                 # fix #15
+    "mmproj_preference": "F16",
+    # hardware estimation (fix #16)
+    "manual_vram_gb": 0.0,
+    "manual_ram_gb": 0.0,
+    "context_length": 8192,
+    "kv_per_b": 0.09,                           # GB of KV cache per 1B params @4k ctx
+    "ram_reserve_gb": 2.0,
+    "vram_reserve_gb": 0.5,
+    # scheduling / behaviour
+    "schedule_enabled": False,
+    "schedule_from": "23:00",
+    "schedule_to": "07:00",
+    "auto_shutdown": False,
+    "notify_on_finish": True,
+    "minimize_to_tray": True,
+    # disk safety (fix #10)
+    "reserve_mb": 1024,
+    # internal
+    "recent_repos": [],
+}
+
+_CACHE: dict | None = None
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def exe_dir() -> str:
+    if is_frozen():
+        return os.path.dirname(os.path.abspath(sys.executable))
+    # .../HF-Downloader-v2/main.py -> project root (for portable.flag lookup)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def is_portable() -> bool:
+    flag = os.environ.get("HFD_PORTABLE", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    for name in ("portable.flag", "portable.flag.txt"):
+        if os.path.exists(os.path.join(exe_dir(), name)):
+            return True
+    return False
+
+
+def app_dir() -> str:
+    """Writable settings directory (fix #1)."""
+    if is_portable():
+        d = exe_dir()
+        if os.access(d, os.W_OK):
+            return d
+    if sys.platform.startswith("win"):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, APP_NAME)
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "hfdownloader")
+
+
+def config_path() -> str:
+    return os.path.join(app_dir(), "config.json")
+
+
+def tasks_path() -> str:
+    return os.path.join(app_dir(), "tasks.json")
+
+
+def logs_dir() -> str:
+    return os.path.join(app_dir(), "logs")
+
+
+def _read_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _write_json_atomic(path: str, data) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
+def defaults() -> dict:
+    return dict(DEFAULTS)
+
+
+def load() -> dict:
+    """Load settings, merging saved values over defaults."""
+    global _CACHE
+    cfg = dict(DEFAULTS)
+    data = _read_json(config_path())
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if k in cfg and isinstance(cfg[k], list) and isinstance(v, list):
+                cfg[k] = v
+            elif k in cfg and isinstance(cfg[k], dict) and isinstance(v, dict):
+                cfg[k].update(v)
+            elif k in cfg:
+                cfg[k] = v
+    # sanity
+    cfg["output_dir"] = str(cfg["output_dir"]).strip() or DEFAULTS["output_dir"]
+    _CACHE = cfg
+    return cfg
+
+
+def save(cfg: dict) -> None:
+    global _CACHE
+    _write_json_atomic(config_path(), cfg)
+    _CACHE = dict(cfg)
+
+
+def get(key: str, fallback=None):
+    global _CACHE
+    if _CACHE is None:
+        load()
+    return _CACHE.get(key, fallback)
+
+
+def add_recent_repo(cfg: dict, repo_id: str, limit: int = 15) -> None:
+    rec = [r for r in cfg.get("recent_repos", []) if r != repo_id]
+    rec.insert(0, repo_id)
+    cfg["recent_repos"] = rec[:limit]
+
+
+def migrate_v1(cfg_dir_old: str, cfg: dict) -> dict:
+    """Import a few fields from the old v1 config.json if present (best effort)."""
+    data = _read_json(os.path.join(cfg_dir_old, "config.json"))
+    if isinstance(data, dict):
+        for k_old, k_new in (("output_dir", "output_dir"), ("proxy", "proxy"),
+                             ("vram_gb", "manual_vram_gb"), ("ram_gb", "manual_ram_gb")):
+            if data.get(k_old) and not cfg.get(k_new if k_new != "manual_vram_gb" else "manual_vram_gb"):
+                cfg[k_new] = data[k_old]
+    return cfg
