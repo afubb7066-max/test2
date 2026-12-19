@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
 
 APP_NAME = "HFDownloader"
 CONFIG_VERSION = 2
@@ -37,6 +41,8 @@ DEFAULTS = {
     "speed_limit_mbps": 0,                      # 0 = unlimited
     "verify_sha256": True,
     "save_link_file": True,                     # <model>/huggingface-link.txt
+    "include_patterns": "",                     # comma/newline glob or regex
+    "exclude_patterns": "",
     # selection defaults
     "auto_select_mmproj": True,                 # fix #15
     "mmproj_preference": "F16",
@@ -71,6 +77,18 @@ def exe_dir() -> str:
     if is_frozen():
         return os.path.dirname(os.path.abspath(sys.executable))
     # .../HF-Downloader-v2/main.py -> project root (for portable.flag lookup)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resource_dir() -> str:
+    """Directory containing bundled read-only resources (fonts, etc.).
+
+    PyInstaller's one-file bundle unpacks resources into ``_MEIPASS``; this is
+    deliberately separate from ``exe_dir()``, which must continue to point at
+    the real executable for portable-mode detection.
+    """
+    if is_frozen():
+        return os.path.abspath(getattr(sys, "_MEIPASS", exe_dir()))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -117,17 +135,34 @@ def _read_json(path: str):
         return None
 
 
+_WRITE_LOCK = threading.Lock()
+
+
 def _write_json_atomic(path: str, data) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-        f.flush()
+    """Write JSON without ever exposing a partial file to another process.
+
+    A unique temporary file is important here as well as in ``fsutil``: the
+    settings dialog and the engine can save at the same time.
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    with _WRITE_LOCK:
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
         try:
-            os.fsync(f.fileno())
-        except Exception:
-            pass
-    os.replace(tmp, path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp, path)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
 
 def defaults() -> dict:
@@ -141,6 +176,11 @@ def load() -> dict:
     data = _read_json(config_path())
     if isinstance(data, dict):
         for k, v in data.items():
+            # Tokens belong exclusively to security.py (keyring, environment,
+            # or the restricted fallback file).  Never round-trip a legacy
+            # plaintext token through config.json.
+            if k == "token":
+                continue
             if k in cfg and isinstance(cfg[k], list) and isinstance(v, list):
                 cfg[k] = v
             elif k in cfg and isinstance(cfg[k], dict) and isinstance(v, dict):
@@ -155,12 +195,51 @@ def load() -> dict:
 
 def save(cfg: dict) -> None:
     global _CACHE
-    _write_json_atomic(config_path(), cfg)
-    _CACHE = dict(cfg)
+    # Be defensive for callers which still pass the engine's live cfg (the
+    # engine needs a token in memory, but it must never be persisted here).
+    safe_cfg = {k: v for k, v in cfg.items() if k != "token"}
+    _write_json_atomic(config_path(), safe_cfg)
+    _CACHE = dict(safe_cfg)
+
+
+def validate_settings(cfg: dict) -> list:
+    """Return human-readable validation errors for user-editable settings."""
+    errors = []
+    endpoint = str(cfg.get("hf_endpoint", "") or "").strip()
+    try:
+        ep = urlsplit(endpoint)
+        if ep.scheme not in ("http", "https") or not ep.netloc:
+            errors.append("endpoint must be an absolute http(s) URL")
+    except Exception:
+        errors.append("endpoint is not a valid URL")
+
+    template = str(cfg.get("folder_template", "") or "")
+    allowed = {"owner", "repo", "revision"}
+    try:
+        import string
+        fields = {name for _, name, _, _ in string.Formatter().parse(template)
+                  if name}
+        if not fields.issubset(allowed) or not fields:
+            errors.append("folder template contains an unknown placeholder")
+        if template.startswith(("/", "\\")) or ".." in template.replace("\\", "/").split("/"):
+            errors.append("folder template must be a relative path")
+    except (ValueError, TypeError):
+        errors.append("folder template has invalid braces")
+
+    for key in ("schedule_from", "schedule_to"):
+        value = str(cfg.get(key, "") or "")
+        if not re.match(r"^(?:[01]?\d|2[0-3]):[0-5]\d$", value):
+            errors.append(f"{key} must be a valid HH:MM time")
+    return errors
+
+
+def validate_or_raise(cfg: dict) -> None:
+    errors = validate_settings(cfg)
+    if errors:
+        raise ValueError("; ".join(errors))
 
 
 def get(key: str, fallback=None):
-    global _CACHE
     if _CACHE is None:
         load()
     return _CACHE.get(key, fallback)

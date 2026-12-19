@@ -1,9 +1,7 @@
-# HF Downloader v2 requirements (latest libraries)
-PySide6>=6.6
-huggingface_hub>=0.26
-requests>=2.31
-psutil>=5.9
-keyring>=24
-pynvml>=11.5 ; platform_system != "Darwin"
-# dev only (optional):
-# pytest>=8
+# HF Downloader v2 runtime dependencies (bounded compatible ranges)
+PySide6>=6.6,<7
+huggingface_hub>=0.26,<1
+requests[socks]>=2.31,<3
+psutil>=5.9,<8
+keyring>=24,<26
+pynvml>=11.5,<12 ; platform_system != "Darwin"

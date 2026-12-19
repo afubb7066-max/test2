@@ -118,7 +118,7 @@ QSystemTrayIcon { width: 22px; height: 22px; }
 def _load_font(app) -> None:
     try:
         from PySide6.QtGui import QFontDatabase
-        fonts_dir = os.path.join(config.exe_dir(), "fonts")
+        fonts_dir = os.path.join(config.resource_dir(), "fonts")
         loaded = False
         if os.path.isdir(fonts_dir):
             for name in ("Vazirmatn-Regular.ttf", "Vazirmatn-Bold.ttf"):

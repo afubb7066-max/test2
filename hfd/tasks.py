@@ -95,17 +95,25 @@ class Task:
     # ------------------------------------------------------------------ paths
     @property
     def dest_dir(self) -> str:
-        tpl = self.folder_template
-        sub = tpl
-        if "{owner}" in tpl or "{repo}" in tpl or "{revision}" in tpl:
+        tpl = self.folder_template or "{owner}/{repo}"
+        # A revision may contain slashes (feature/foo).  It is one path
+        # component in the destination, not an instruction to create extra
+        # directories.  Keep the original revision for the HF API and use a
+        # safe, readable form only for the local folder name.
+        revision = self.revision.replace("/", "_").replace("\\", "_")
+        try:
             sub = tpl.format(owner=self.owner, repo=self.name,
-                             revision=self.revision)
+                             revision=revision)
+        except (KeyError, ValueError):
+            # Old/hand-edited configs should not make queue loading crash.
+            sub = "{owner}/{repo}"
+            sub = sub.format(owner=self.owner, repo=self.name)
         # non-main revision always gets a suffix to avoid mixing versions (fix #24)
         if self.revision and self.revision != "main" and \
-                "{revision}" not in tpl and "@%s" % self.revision not in sub:
-            sub = sub + "@" + fsutil.sanitize_component(self.revision)
+                "{revision}" not in tpl and "@%s" % revision not in sub:
+            sub = sub + "@" + fsutil.sanitize_component(revision)
         return os.path.join(self.dest_root, *[
-            fsutil.sanitize_component(p) for p in sub.split("/") if p])
+            fsutil.sanitize_component(p) for p in sub.replace("\\", "/").split("/") if p])
 
     @property
     def tmp_dir(self) -> str:

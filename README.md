@@ -94,6 +94,9 @@ python3 main.py
 تنظیمات/توکن/صف در `%APPDATA%\HFDownloader` ذخیره می‌شوند و با بستن برنامه پاک نمی‌شوند.
 برای حالت پرتابل (تنظیمات کنار exe) یک فایل خالی با نام `portable.flag` کنار exe بسازید.
 
+### ساخت خودکار EXE و release
+workflow ی `.github/workflows/windows-exe-release.yml` روی هر push/pull request تست می‌گیرد و EXE می‌سازد. برای انتشار عمومی، تگ `v*` (مثلاً `v2.0.1`) بسازید و push کنید؛ job ویندوز پس از گذراندن تست‌ها فایل `HF-Downloader.exe` را به GitHub Release همان تگ اضافه می‌کند. artifact EXE نیز برای اجرای دستی در دسترس است.
+
 ---
 
 ## استفاده
@@ -108,10 +111,10 @@ python3 main.py
 
 ## نکته‌ها
 
-- توکن را در تنظیمات ذخیره کنید (Credential Manager)؛ برای مخازن gated و کاهش محدودیت نرخ لازم است.
+- توکن را در تنظیمات ذخیره کنید (Credential Manager)؛ اگر keyring در دسترس نباشد، fallback محدود به ۰۶۰۰ در پوشه‌ی تنظیمات ذخیره و دوباره خوانده می‌شود. توکن هیچ‌وقت در `config.json` نوشته نمی‌شود. برای مخازن gated و کاهش محدودیت نرخ لازم است.
 - اگر از آینه‌ی `hf-mirror.com` استفاده می‌کنید، بدانید توکن شما موقع واکشی به آن هاست هم می‌رود (برنامه هشدار می‌دهد).
 - فونت وزیرمتن در این مخزن گیت‌هاب آپلود نشده (حجم باینری)؛ برنامه بدون آن با فونت سیستم کار می‌کند. برای فونت اصلی دو فایل `Vazirmatn-Regular.ttf` و `Vazirmatn-Bold.ttf` را در پوشه‌ی `fonts/` بگذارید — راهنما در `fonts/README.md`.
-- تست‌ها: `python -m pytest tests/` — بدون نیاز به اینترنت (سرور HTTP محلی).
+- تست‌ها: `python -m pytest tests/` — بدون نیاز به اینترنت (سرور HTTP محلی). سوییت فعلی ۸۲ تست غیرUI دارد؛ smoke-testQt در CI ویندوز اجرا می‌شود و در سیستم بدون libGL skip می‌شود.
 - لاگ برنامه: `~/.config/hfdownloader/logs/hfd.log` یا `%APPDATA%\HFDownloader\logs\hfd.log`.
 
 ---

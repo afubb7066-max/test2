@@ -190,29 +190,45 @@ class RawFileTreePanel(QTreeWidget):
     def _apply_toggle(self, item: QTreeWidgetItem, state) -> None:
         with QSignalBlocker(self):
             self._set_state(item, state)
+            self._refresh_parents(item)
         self._emit_selection()
 
     def _set_state(self, item: QTreeWidgetItem, state) -> None:
+        # Do not refresh ancestors for every descendant: toggling a large repo
+        # then becomes O(n), rather than the old O(n²) behavior.
         item.setCheckState(0, state)
         for i in range(item.childCount()):
             self._set_state(item.child(i), state)
-        self._refresh_parents(item)
+
+    @staticmethod
+    def _depth(item: QTreeWidgetItem) -> int:
+        depth = 0
+        while item.parent() is not None:
+            depth += 1
+            item = item.parent()
+        return depth
+
+    def _refresh_item_state(self, item: QTreeWidgetItem) -> None:
+        full = 0
+        nonempty = 0
+        total = item.childCount()
+        for i in range(total):
+            state = item.child(i).checkState(0)
+            if state == Qt.CheckState.Checked:
+                full += 1
+            if state != Qt.CheckState.Unchecked:
+                nonempty += 1
+        if total and full == total:
+            item.setCheckState(0, Qt.CheckState.Checked)
+        elif nonempty:
+            item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+        else:
+            item.setCheckState(0, Qt.CheckState.Unchecked)
 
     def _refresh_parents(self, item: QTreeWidgetItem) -> None:
         p = item.parent()
         while p is not None:
-            checked = 0
-            total = p.childCount()
-            for i in range(total):
-                st = p.child(i).checkState(0)
-                if st == Qt.CheckState.Checked:
-                    checked += 1
-            if checked == 0:
-                p.setCheckState(0, Qt.CheckState.Unchecked)
-            elif checked == total:
-                p.setCheckState(0, Qt.CheckState.Checked)
-            else:
-                p.setCheckState(0, Qt.CheckState.PartiallyChecked)
+            self._refresh_item_state(p)
             p = p.parent()
 
     def keyPressEvent(self, event) -> None:
@@ -305,8 +321,15 @@ class RawFileTreePanel(QTreeWidget):
         with QSignalBlocker(self):
             for it in touched:
                 it.setCheckState(0, state)
+            ancestors = set()
             for it in touched:
-                self._refresh_parents(it)
+                parent = it.parent()
+                while parent is not None:
+                    ancestors.add(parent)
+                    parent = parent.parent()
+            # Bottom-up once per ancestor avoids repeated sibling scans.
+            for parent in sorted(ancestors, key=self._depth, reverse=True):
+                self._refresh_item_state(parent)
         self._emit_selection()
 
     def set_header_labels(self) -> None:
@@ -378,6 +401,7 @@ class QuantPickerPanel(QWidget):
         self._current_repo: str | None = None
         self._current_scope: str = ""
         self._state_provider = None   # callable repo_key -> {group_key:(n,t)}
+        self._mmproj_preference = "F16"
 
         self.repo_combo.activated.connect(self._on_repo_changed)
         self.scope_combo.activated.connect(self._on_scope_changed)
@@ -385,6 +409,9 @@ class QuantPickerPanel(QWidget):
     # -------------------------------------------------------------- public
     def set_state_provider(self, fn) -> None:
         self._state_provider = fn
+
+    def set_mmproj_preference(self, preference: str) -> None:
+        self._mmproj_preference = (preference or "F16").upper()
 
     def current_repo(self) -> str | None:
         return self._current_repo
@@ -451,8 +478,12 @@ class QuantPickerPanel(QWidget):
         if not mms:
             return
         mms.sort(key=lambda g: (g.get("scope", "") != "", g.get("scope", "")))
-        pref = ["MMPROJ-F16", "MMPROJ-BF16", "MMPROJ-F32", "MMPROJ-FP16",
-                "MMPROJ-FP32", "MMPROJ"]
+        preferred = self._mmproj_preference.upper()
+        pref = [f"MMPROJ-{preferred}", "MMPROJ-F16", "MMPROJ-BF16",
+                "MMPROJ-F32", "MMPROJ-FP16", "MMPROJ-FP32", "MMPROJ"]
+        # Preserve order while removing duplicates (the configured preference
+        # is tried first, then the safe defaults).
+        pref = list(dict.fromkeys(pref))
         by_label = {}
         for g in mms:                      # root scope wins on ties
             by_label.setdefault(g["base_label"].upper(), g)
@@ -527,7 +558,7 @@ class QuantPickerPanel(QWidget):
         # mmproj groups).  Sub-folder scopes that only hold "other" files
         # (e.g. lora/) would just clutter the version selector — those
         # files are picked in the raw tree.
-        primary = [g for g in groups if g["kind"] in ("quant", "mmproj")]
+        primary = [g for g in groups if g["kind"] in ("quant", "mmproj", "lora")]
         scope_src = primary if primary else groups
         scopes = sorted({g.get("scope", "") for g in scope_src},
                         key=lambda s: (s != "", s))
@@ -544,7 +575,7 @@ class QuantPickerPanel(QWidget):
 
         rows = [g for g in groups if g.get("scope", "") == self._current_scope]
         rows.sort(key=lambda g: (
-            {"quant": 0, "mmproj": 1, "other": 2}.get(g["kind"], 3),
+            {"quant": 0, "lora": 1, "mmproj": 2, "other": 3}.get(g["kind"], 4),
             -g.get("rank", 0), -g["size"], g["base_label"]))
         for g in rows:
             row = QTreeWidgetItem()
@@ -681,6 +712,9 @@ class DownloadFilesView(QWidget):
     def auto_pick_mmproj(self, repo_key: str) -> None:
         self.picker.auto_pick_mmproj(repo_key)
 
+    def set_mmproj_preference(self, preference: str) -> None:
+        self.picker.set_mmproj_preference(preference)
+
     def retranslate(self) -> None:
         self.raw.set_header_labels()
         self.picker.retranslate()
@@ -726,6 +760,9 @@ class QueuePanel(QTreeWidget):
                 item.setText(0, f"{t.repo_id}  ({t.revision})")
                 item.setText(1, str(len(t.files)))
                 item.setText(2, i18n.fmt_size(t.total_size))
+                item.setText(3, f"{t.progress:.1f}%")
+                item.setText(4, i18n.fmt_speed(t.speed))
+                item.setText(5, i18n.fmt_eta(t.eta))
                 item.setText(6, self.state_text(t))
                 self._color_status(item, t)
                 self.addTopLevelItem(item)
@@ -737,6 +774,7 @@ class QueuePanel(QTreeWidget):
                     child.setText(2, i18n.fmt_size(f.size))
                     child.setText(3, f"{f.progress:.0f}%")
                     child.setText(6, self.file_state_text(f))
+                    child.setData(0, ROLE_META, {"task_id": t.id, "path": f.path})
                     item.addChild(child)
                     self._file_rows[(t.id, f.path)] = (f.done_bytes, f.state)
         self.headers()
@@ -757,10 +795,14 @@ class QueuePanel(QTreeWidget):
             for row_idx, f in enumerate(files):
                 path, size, done, state, prog = f
                 key = (tid, path)
-                last = self._file_rows.get(key)
-                if last and last[0] == done and last[1] == state:
-                    continue
                 child = item.child(row_idx)
+                if child is None:
+                    # Be tolerant of a changed file order after a queue reload.
+                    for i in range(item.childCount()):
+                        meta = item.child(i).data(0, ROLE_META) or {}
+                        if meta.get("path") == path:
+                            child = item.child(i)
+                            break
                 if child is None:
                     continue
                 child.setText(3, f"{prog:.0f}%")
@@ -809,6 +851,8 @@ class QueuePanel(QTreeWidget):
         if item is not None:
             meta = item.data(0, ROLE_META) or {}
             tid = meta.get("task_id")
+            if not tid and item.parent() is not None:
+                tid = (item.parent().data(0, ROLE_META) or {}).get("task_id")
         for key, act in acts.items():
             if act is chosen:
                 self.window().on_queue_action(key, tid)
