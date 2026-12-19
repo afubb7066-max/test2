@@ -37,6 +37,10 @@ QUANT_RE = re.compile(
 )
 
 MMPROJ_RE = re.compile(r"(?<![A-Za-z0-9])mmproj(?![A-Za-z0-9])", re.IGNORECASE)
+# LoRA adapters are a different artifact from a quantized base model.  Keep
+# this expression deliberately broad: common names include lora-adapter-F16,
+# MyLoRA-LoRA and adapter-lora-Q4_K_M.
+LORA_RE = re.compile(r"lora", re.IGNORECASE)
 
 # quality rank 0..100 (higher = better) — fix #17
 QUALITY_RANK = {
@@ -44,7 +48,8 @@ QUALITY_RANK = {
     "BF16": 98, "F16": 96, "FP16": 96,
     "Q8_0": 88, "INT8": 84, "FP8": 85,
     "Q6_K": 78,
-    "Q5_K_L": 73, "Q5_K_M": 72, "Q5_K_S": 70, "Q5_0": 70, "Q5_1": 70, "Q5_K": 71,
+    "Q5_K_L": 73, "Q5_K_M": 72, "Q5_K_S": 70, "Q5_K_XL": 75,
+    "UD-Q5_K_XL": 77, "Q5_0": 70, "Q5_1": 70, "Q5_K": 71,
     "Q4_K_XL": 66, "UD-Q4_K_XL": 67, "Q4_K_M": 64, "Q4_K_S": 60, "Q4_0": 58,
     "Q4_1": 58, "Q4_K": 62,
     "IQ4_XS": 57, "IQ4_NL": 56,
@@ -63,7 +68,8 @@ BITS_BPW = {
     "F32": 32, "FP32": 32, "BF16": 16, "F16": 16, "FP16": 16,
     "Q8_0": 8.5, "INT8": 8.5, "FP8": 8.5,
     "Q6_K": 6.6,
-    "Q5_K_L": 5.9, "Q5_K_M": 5.7, "Q5_K_S": 5.5, "Q5_0": 5.5, "Q5_1": 5.7, "Q5_K": 5.7,
+    "Q5_K_L": 5.9, "Q5_K_M": 5.7, "Q5_K_S": 5.5, "Q5_K_XL": 6.0,
+    "UD-Q5_K_XL": 6.0, "Q5_0": 5.5, "Q5_1": 5.7, "Q5_K": 5.7,
     "Q4_K_XL": 4.9, "UD-Q4_K_XL": 4.9, "Q4_K_M": 4.85, "Q4_K_S": 4.55, "Q4_0": 4.55,
     "Q4_1": 5.0, "Q4_K": 4.8,
     "IQ4_XS": 4.25, "IQ4_NL": 4.5,
@@ -106,11 +112,26 @@ def mmproj_variant(path: str) -> str:
     return ""
 
 
+def _explicit_lora_name(base: str) -> bool:
+    """Recognize adapter filenames without confusing arbitrary model names.
+
+    Names such as ``lora-adapter-F16.gguf`` and ``adapter-lora-Q4.gguf`` are
+    unambiguous.  Older repos also use ``MyLoRA-LoRA.gguf``; those are kept in
+    a distinct LoRA-labelled ``other`` group for compatibility with existing
+    pickers, while still never merging with a quantized base model.
+    """
+    low = base.lower()
+    if low.startswith("lora") or "adapter-lora" in low or "lora-adapter" in low:
+        return True
+    return bool(re.search(r"lora[-_.].*(?:f16|bf16|f32|fp16|fp32|q\d|iq\d|ud-)",
+                          low, re.IGNORECASE))
+
+
 def group_for_file(path: str) -> tuple:
     """Classify a repo file.
 
     Returns (kind, group_label, rank) where kind is one of:
-      'mmproj', 'quant', 'other', 'file'
+      'mmproj', 'lora', 'quant', 'other', 'file'
     rank is a float for sorting (higher = better quality).
     """
     base = os.path.basename(path)
@@ -124,18 +145,38 @@ def group_for_file(path: str) -> tuple:
     if MMPROJ_RE.search(low):
         return "mmproj", "mmproj", 90
 
+    if LORA_RE.search(base):
+        lora_quant = detect_quant(base)
+        if _explicit_lora_name(base):
+            label = "lora" + (f"-{lora_quant}" if lora_quant else "")
+            return "lora", label, QUALITY_RANK.get(lora_quant, 90)
+        # Compatibility for older MyLoRA-LoRA-style names: retain the old
+        # ``other`` category but give it a LoRA-specific identity so it still
+        # cannot be merged with model-F16/model-Q4 groups.
+        return "other", "lora:" + base, 90
+
     q = detect_quant(base)
     if not q:
         # quant may live in a parent folder (TheBloke / unsloth layout)
-        for parent in os.path.dirname(path.replace("\\", "/")).split("/"):
+        # Nearest folder wins; iterating from the root could select an outer
+        # quant label instead of the actual v1/v2/Q8_0 folder.
+        parents = [p for p in os.path.dirname(path.replace("\\", "/")).split("/") if p]
+        for parent in reversed(parents):
             q = detect_quant(parent)
             if q:
                 break
     if q:
-        rank = QUALITY_RANK.get(q, _rank_fallback(q))
+        rank = quality_rank(q)
         return "quant", q, rank
 
     if low.endswith(".gguf"):
+        return "other", "other:" + base, 0
+    # Basic non-GGUF weight support: these files can still be selected and
+    # given a rough fit estimate.  tokenizer.bin and similar metadata remain
+    # ordinary files.
+    is_weight = low.endswith((".safetensors", ".pt", ".pth", ".ckpt")) or (
+        low.endswith(".bin") and re.search(r"model|weight|pytorch|consolidated", low))
+    if is_weight:
         return "other", "other:" + base, 0
     return "file", "", 0
 
@@ -150,23 +191,57 @@ def _rank_fallback(q: str) -> float:
 
 
 def bits_of(label: str) -> float:
+    label = (label or "").upper()
     if label in BITS_BPW:
         return BITS_BPW[label]
-    m = re.match(r"^(?:UD-|ICL-)?(?:IQ|Q|TQ)?(\d)", label)
-    return float(m.group(1)) + 0.5 if m else 8.0
+    # UD-/ICL- are packaging prefixes, not different bit widths.
+    bare = re.sub(r"^(?:UD|ICL)-", "", label)
+    if bare in BITS_BPW:
+        return BITS_BPW[bare]
+    m = re.search(r"(?:IQ|Q|TQ)([2-8])(?:_K)?", bare)
+    if m:
+        return float(m.group(1)) + 0.5
+    m = re.search(r"(?:F|FP|BF)(16|32)", bare)
+    if m:
+        return float(m.group(1))
+    return 8.0
 
 
 def params_from_name(name: str) -> tuple:
-    """Extract (total_params_b, active_params_b) from a model name like
-    'Qwen4-35B-A3B' -> (35.0, 3.0); returns (0, 0) when unknown."""
+    """Extract ``(total_params_b, active_params_b)`` from a model name.
+
+    MoE names such as ``Mixtral-8x7B`` describe 8 experts of 7B each; using
+    only the final ``7B`` would underestimate the model by almost an order of
+    magnitude.  The nominal total is reported (56B for 8x7B); an explicit
+    ``A3B``/``A22B`` marker still supplies the active-parameter estimate.
+    """
     total = active = 0.0
-    m = re.search(r"(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z0-9])", name)
-    if m:
-        total = float(m.group(1))
+    moe = re.search(r"(?<![\d.])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z0-9])",
+                    name)
+    if moe:
+        total = float(moe.group(1)) * float(moe.group(2))
+    else:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z0-9])", name)
+        if m:
+            total = float(m.group(1))
     m = re.search(r"[Aa](\d+(?:\.\d+)?)\s*[Bb](?![A-Za-z0-9])", name)
     if m:
         active = float(m.group(1))
     return total, active
+
+
+def params_from_size(size_bytes: int, label: str = "") -> float:
+    """Estimate total parameters in billions from file size and bits/weight."""
+    try:
+        bpw = bits_of(label)
+        if size_bytes <= 0 or bpw <= 0:
+            return 0.0
+        # Decimal billions are the convention used by model names.  The
+        # estimate is intentionally approximate; it is only a fallback when
+        # the name has no parameter count.
+        return max(0.0, int(size_bytes) * 8.0 / (bpw * 1_000_000_000))
+    except Exception:
+        return 0.0
 
 
 def _quant_component(p: str) -> bool:
@@ -189,7 +264,7 @@ def scope_of(path: str, kind: str, label: str) -> str:
     if not dirs:
         return ""
     parts = dirs.split("/")
-    if kind in ("quant", "mmproj"):
+    if kind in ("quant", "mmproj", "lora"):
         parts = [p for p in parts if not _quant_component(p)]
     return "/".join(parts)
 
@@ -253,7 +328,7 @@ def classify_files(files: list) -> dict:
             shown = g["scope"] if g["scope"] else "root"
             g["label"] = f'{g["base_label"]} [{shown}]'
 
-    order = {"quant": 0, "mmproj": 1, "other": 2, "file": 3}
+    order = {"quant": 0, "lora": 1, "mmproj": 2, "other": 3, "file": 4}
     out = sorted(groups.values(),
                  key=lambda g: (order[g["kind"]], -g["size"],
                                 g.get("scope", ""), g["label"]))
@@ -261,6 +336,10 @@ def classify_files(files: list) -> dict:
 
 
 def quality_rank(label: str) -> float:
+    label = (label or "").upper()
     if label in QUALITY_RANK:
         return QUALITY_RANK[label]
+    bare = re.sub(r"^(?:UD|ICL)-", "", label)
+    if bare in QUALITY_RANK:
+        return QUALITY_RANK[bare] + (2 if label.startswith("UD-") else 0)
     return _rank_fallback(label)

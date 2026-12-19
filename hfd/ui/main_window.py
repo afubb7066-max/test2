@@ -51,6 +51,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = config.load()
         i18n.set_language(self.cfg.get("language", "fa"))
+        # Token is loaded once, not from keyring/disk on every scheduler or
+        # chunk iteration.  It is kept out of self.cfg and config.save().
+        self._token_cache = security.load_token()
+        self.tray = None
+        self._really_exiting = False
+        self._shutdown_box = None
+        self._shutdown_timer = None
+        self._shutdown_remaining = 60
 
         self.bridge = Bridge()
         self.engine = Engine(
@@ -72,13 +80,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(i18n.tr("app_title"))
         self.resize(1080, 720)
         self._build_ui()
+        self.tree.set_mmproj_preference(self.cfg.get("mmproj_preference", "F16"))
         self._load_queue_on_start()
         self._wire()
         self._refresh_recent()
         self._update_hw_bar()
         self.retranslate()
 
-        self.tray = None
         if self.cfg.get("minimize_to_tray", True):
             self._build_tray()
 
@@ -87,9 +95,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ settings
     def _live_cfg(self) -> dict:
-        """Engine reads live settings; the token is fetched from storage."""
+        """Return live engine settings with the cached in-memory token."""
         cfg = dict(self.cfg)
-        cfg["token"] = security.load_token()
+        cfg.pop("token", None)
+        cfg["token"] = self._token_cache
         return cfg
 
     def _apply_speed_limit(self):
@@ -144,7 +153,6 @@ class MainWindow(QMainWindow):
 
         self.hw_bar = QLabel("")
         self.hw_bar.setWordWrap(True)
-        btn_hw = self.hw_bar  # label only; opens settings via double-click
         dl_lay.addWidget(self.hw_bar)
 
         self.tree = DownloadFilesView()
@@ -222,6 +230,7 @@ class MainWindow(QMainWindow):
         self.bridge.sig_fetch_error.connect(self._on_fetch_error)
         self.bridge.sig_fetch_done.connect(self._on_fetch_done)
         self.bridge.sig_search.connect(self.search.set_results)
+        self.bridge.sig_hw.connect(self.hw_bar.setText)
 
     def _load_queue_on_start(self):
         # fix #4: tasks keep their saved state; nothing auto-starts unless
@@ -259,18 +268,32 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
 
     def open_settings(self):
-        dlg = SettingsDialog(self._live_cfg(), self)
+        # Never pass the live engine cfg (which contains a token) to the
+        # settings dialog or config.save().  A blank token is only cleared when
+        # the user actually edited the field.
+        dlg = SettingsDialog(dict(self.cfg), self)
         if dlg.exec() != SettingsDialog.DialogCode.Accepted:
             return
-        new_cfg = dlg.result_cfg()
+        try:
+            new_cfg = dlg.result_cfg()
+            config.validate_or_raise(new_cfg)
+        except ValueError as e:
+            QMessageBox.warning(self, i18n.tr("settings"), str(e))
+            return
+        new_cfg.pop("token", None)
         lang_changed = new_cfg.get("language") != self.cfg.get("language")
         self.cfg = new_cfg
         config.save(self.cfg)
-        # token field saved separately if the user typed one
-        tok = dlg.token_edit.text().strip()
-        if tok:
-            security.save_token(tok)
+        if dlg.token_dirty:
+            ok, _backend = security.save_token(dlg.token_edit.text())
+            if not ok:
+                QMessageBox.warning(self, i18n.tr("settings"),
+                                    i18n.tr("token_fail", err="could not save token"))
+        self._token_cache = security.load_token()
+        self.tree.set_mmproj_preference(self.cfg.get("mmproj_preference", "F16"))
         self._apply_speed_limit()
+        if not self.cfg.get("auto_shutdown", False):
+            self._cancel_auto_shutdown()
         if lang_changed:
             i18n.set_language(self.cfg.get("language", "fa"))
             theme.apply_theme(QApplication.instance(), i18n.language())
@@ -296,7 +319,7 @@ class MainWindow(QMainWindow):
         self.btn_fetch.setText(i18n.tr("fetching"))
         if invalid:
             self.info_bar.setText(i18n.tr("invalid_lines") + ":\n" +
-                                  "\n".join(invalid[0][0] for _ in [0]))
+                                  "\n".join(f"{ln} — {why}" for ln, why in invalid[:6]))
 
         def worker():
             for p in parsed:
@@ -328,14 +351,28 @@ class MainWindow(QMainWindow):
                 info = {"id": p["repo_id"]}
         if p.get("single_file"):
             keep = p["single_file"]
-            files = [f for f in files if f["path"] == keep] or files
+            files = [f for f in files if f["path"] == keep]
+            if not files:
+                raise ValueError(f"file not found in revision {p['revision']}: {keep}")
+        if p.get("folder"):
+            folder = p["folder"].strip("/")
+            files = [f for f in files if f["path"] == folder or
+                     f["path"].startswith(folder + "/")]
+            if not files:
+                raise ValueError(f"folder not found in revision {p['revision']}: {folder}")
 
         cfg = self._live_cfg()
+        files = linkparse.filter_files(
+            files, cfg.get("include_patterns", ""), cfg.get("exclude_patterns", ""))
+        if not files:
+            raise ValueError("include/exclude filters removed every repo file")
         hw, _ = hardware.detect_with_overrides(cfg)
+        unified = any(g.unified for g in hw.gpus)
         fi = fit.FitInput(
-            vram_gb=hw.vram_gb, ram_free_gb=hw.ram_free_gb,
+            vram_gb=hw.unified_gb if unified else hw.vram_gb,
+            ram_free_gb=hw.ram_free_gb,
             ram_total_gb=hw.ram_total_gb, has_gpu=hw.has_gpu,
-            unified=any(g.unified for g in hw.gpus),
+            unified=unified,
             context_tokens=int(cfg.get("context_length", 8192)),
             kv_per_b=float(cfg.get("kv_per_b", 0.09)),
             ram_reserve_gb=float(cfg.get("ram_reserve_gb", 2)),
@@ -415,11 +452,23 @@ class MainWindow(QMainWindow):
 
     def _refresh_summary(self):
         n, total = self.tree.selection()
-        free = shutil.disk_usage(self.cfg.get("output_dir", ".")).free \
-            if os.path.exists(self.cfg.get("output_dir", ".")) else 0
+        path = os.path.abspath(self.cfg.get("output_dir", ".") or ".")
+        # disk_usage needs an existing directory; walk up to the nearest one
+        # instead of reporting 0 B for a not-yet-created output folder.
+        while not os.path.exists(path) and os.path.dirname(path) != path:
+            path = os.path.dirname(path)
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError:
+            free = 0
         self.lbl_summary.setText(i18n.tr(
             "selected_summary", n=n, size=i18n.fmt_size(total),
             free=i18n.fmt_size(free)))
+
+    @staticmethod
+    def _queue_file_key(task) -> tuple:
+        return (task.repo_type, task.repo_id, task.revision,
+                tuple(sorted(f.path for f in task.files)))
 
     def on_add_to_queue(self):
         sel = self.tree.selected_by_repo()
@@ -427,16 +476,21 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, i18n.tr("app_title"),
                                     i18n.tr("no_files_selected"))
             return
-        existing = {f"{t.repo_type}:{t.repo_id}@{t.revision}"
-                    for t in self.engine.tasks}
         for bucket in sel:
-            info = bucket.get("info") or {}
             key = bucket["repo_key"]
             payload = self._fetch_results.get(key, {})
             repo_id = payload.get("repo_id") or key
             repo_type = payload.get("repo_type", "model")
             revision = payload.get("revision", "main")
-            if key in existing and not self._confirm_duplicate(repo_id):
+            paths = tuple(sorted(f["path"] for f in bucket["files"]))
+            duplicate = any(
+                t.repo_type == repo_type and t.repo_id == repo_id and
+                t.revision == revision and
+                tuple(sorted(f.path for f in t.files)) == paths
+                for t in self.engine.tasks)
+            # Different quant/file selections in one repo are valid queue
+            # entries; only the exact same file set is considered duplicate.
+            if duplicate and not self._confirm_duplicate(repo_id):
                 continue
             specs = [FileSpec(path=f["path"], size=f["size"],
                               sha256=f.get("sha256", ""))
@@ -451,8 +505,6 @@ class MainWindow(QMainWindow):
             config.save(self.cfg)
             self._refresh_recent()
             self.info_bar.setText(i18n.tr("added_to_queue", repo=repo_id))
-        existing = {f"{t.repo_type}:{t.repo_id}@{t.revision}"
-                    for t in self.engine.tasks}
 
     def _confirm_duplicate(self, repo_id: str) -> bool:
         ret = QMessageBox.question(
@@ -478,6 +530,9 @@ class MainWindow(QMainWindow):
     def _queue_changed(self):
         with self.engine.lock:
             tasks = list(self.engine.tasks)
+        if self._shutdown_timer is not None and (
+                not tasks or any(t.state != "Completed" for t in tasks)):
+            self._cancel_auto_shutdown()
         self.queue.rebuild(tasks)
         self._update_status_bar()
 
@@ -576,12 +631,16 @@ class MainWindow(QMainWindow):
         def render():
             cfg = self._live_cfg()
             hw, note = hardware.detect_with_overrides(cfg)
+            unified = any(g.unified for g in hw.gpus)
+            vram = hw.unified_gb if unified else hw.vram_gb
             suffix = "  " + i18n.tr("hardware_note_manual") if note else ""
-            self.hw_bar.setText(
-                f'{i18n.tr("vram")}: {hw.vram_gb:.1f} GB '
+            text = (
+                f'{i18n.tr("vram")}: {vram:.1f} GB '
                 f'[{hw.gpu_names}]  |  {i18n.tr("ram")}: '
                 f'{hw.ram_free_gb:.1f}/{hw.ram_total_gb:.1f} GB  |  '
                 f'{i18n.tr("ctx")}: {cfg.get("context_length", 8192)}{suffix}')
+            # Qt widgets may only be touched from the GUI thread.
+            self.bridge.sig_hw.emit(text)
 
         th = threading.Thread(target=render, daemon=True)
         self._threads.append(th)
@@ -605,34 +664,112 @@ class MainWindow(QMainWindow):
         if t is None:
             return      # task removed meanwhile; engine already unblocked it
         dlg = ConflictDialog(path, local, remote, self)
-        dlg.exec()
-        t._conflict_answer = dlg.decision
-        if dlg.apply_all:
-            t.decisions_all = dlg.decision
-        t._conflict_event.set()
+        timer = QTimer(self)
+        timer.setInterval(200)
+
+        def cancel_if_stopped():
+            current = self.engine._find(task_id)
+            if current is None or current.stop.is_set():
+                dlg.reject()
+
+        timer.timeout.connect(cancel_if_stopped)
+        timer.start()
+        try:
+            dlg.exec()
+        finally:
+            timer.stop()
+            current = self.engine._find(task_id)
+            if current is not None:
+                current._conflict_answer = (dlg.decision if not current.stop.is_set()
+                                            else "skip")
+                if dlg.apply_all and not current.stop.is_set():
+                    current.decisions_all = dlg.decision
+                current._conflict_event.set()
 
     def _on_finished_all(self):
         if self.cfg.get("notify_on_finish", True) and self.tray:
-            self.tray.showMessage(i18n.tr("app_title"),
-                                  i18n.tr("queue_done"),
-                                  self.tray.Information, 4000)
+            from PySide6.QtWidgets import QSystemTrayIcon
+            self.tray.showMessage(
+                i18n.tr("app_title"), i18n.tr("queue_done"),
+                QSystemTrayIcon.MessageIcon.Information, 4000)
         if self.cfg.get("auto_shutdown", False):
-            self._log("auto shutdown in 60s (cancel with 'shutdown /a')")
+            self._schedule_auto_shutdown()
+
+    def _schedule_auto_shutdown(self):
+        if self._shutdown_timer is not None:
+            return
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("auto_shutdown"))
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setModal(False)
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel)
+        self._shutdown_box = box
+        self._shutdown_remaining = 60
+
+        def update_text():
+            box.setText(i18n.tr("app_title") + ": auto shutdown in " +
+                        str(self._shutdown_remaining) + " s")
+
+        def on_cancel(_button=None):
+            self._cancel_auto_shutdown()
+
+        def tick():
+            self._shutdown_remaining -= 1
+            if self._shutdown_remaining > 0:
+                update_text()
+                return
+            timer = self._shutdown_timer
+            if timer is not None:
+                timer.stop()
+            self._shutdown_timer = None
+            self._shutdown_box = None
+            box.close()
+            self._execute_auto_shutdown()
+
+        update_text()
+        box.buttonClicked.connect(on_cancel)
+        box.rejected.connect(on_cancel)
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        self._shutdown_timer = timer
+        box.show()
+        timer.start(1000)
+
+    def _cancel_auto_shutdown(self):
+        timer, box = self._shutdown_timer, self._shutdown_box
+        self._shutdown_timer = None
+        self._shutdown_box = None
+        if timer is not None:
+            timer.stop()
+        if box is not None:
+            box.close()
+        if timer is not None:
+            self._log("automatic shutdown cancelled")
+
+    def _execute_auto_shutdown(self):
+        if sys.platform.startswith("win"):
+            cmd = ["shutdown", "/s", "/t", "0"]
+        elif sys.platform == "darwin":
+            cmd = ["osascript", "-e", 'tell app "System Events" to shut down']
+        else:
+            cmd = ["shutdown", "-h", "+1"]
+        try:
+            kwargs = {}
             if sys.platform.startswith("win"):
-                cmd = ["shutdown", "/s", "/t", "60"]
-            elif sys.platform == "darwin":
-                cmd = ["osascript", "-e",
-                       'tell app "System Events" to shut down']
-            else:
-                cmd = ["shutdown", "-h", "+1"]
-            try:
-                subprocess.Popen(cmd)
-            except Exception as e:
-                self._log(f"shutdown failed: {e}")
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(cmd, **kwargs)
+            self._log("automatic shutdown requested: " + " ".join(cmd))
+        except Exception as e:
+            self._log(f"shutdown failed: {e}; on Linux root privileges may be required")
 
     # ---------------------------------------------------------------- tray
     def _build_tray(self):
         from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            self._log("system tray is not available")
+            return
         self.tray = QSystemTrayIcon(theme.make_tray_icon(), self)
         menu = QMenu()
         act_show = QAction(i18n.tr("tray_show"), self)
@@ -655,7 +792,8 @@ class MainWindow(QMainWindow):
         self.tray.show()
 
     def _tray_activated(self, reason):
-        if reason == getattr(self.tray, "Trigger", 3):
+        from PySide6.QtWidgets import QSystemTrayIcon
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self._show_from_tray()
 
     def _show_from_tray(self):

@@ -14,6 +14,8 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import threading
 
 WINDOWS = sys.platform.startswith("win")
 
@@ -62,12 +64,11 @@ def freplace(src: str, dst: str) -> None:
 
 
 def frename(src: str, dst: str) -> str:
-    """Rename, adding .1 .2 ... suffix if dst exists. Returns final name."""
-    base, ext = os.path.splitext(dst)
+    """Rename without overwriting; add a readable ``.1``, ``.2`` suffix."""
     candidate = dst
     n = 1
     while fexists(candidate):
-        candidate = f"{base}.old{n}{ext}"
+        candidate = f"{dst}.{n}"
         n += 1
     os.rename(longpath(src), longpath(candidate))
     return candidate
@@ -115,12 +116,14 @@ def safe_parts(rel_path: str) -> list:
     Rejects absolute paths, drive letters, `..`, empty parts.
     Remaining components are sanitized (fix #6).
     """
-    rel = (rel_path or "").replace("\\", "/").strip().strip("/")
+    raw = (rel_path or "").strip().replace("\\", "/")
+    # Check before stripping slashes: stripping first would turn /etc/passwd
+    # into a seemingly safe relative path.
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise UnsafePath(f"absolute path not allowed: {rel_path!r}")
+    rel = raw.strip("/")
     if not rel:
         raise UnsafePath("empty path")
-    low = rel.lower()
-    if low.startswith("/") or re.match(r"^[a-z]:", low):
-        raise UnsafePath(f"absolute path not allowed: {rel_path!r}")
     parts = []
     for part in rel.split("/"):
         if part in ("", ".",):
@@ -174,13 +177,39 @@ def fsync_file(fh) -> None:
 
 # ---------------------------------------------------------------- atomic json
 
+# A fixed ``path + '.tmp'`` is unsafe when several download threads save their
+# state at the same time.  Unique temporary files plus a per-path lock make the
+# operation atomic without allowing one writer to replace another writer's
+# temporary file (or os.replace to fail with FileNotFoundError).
+_ATOMIC_LOCKS: dict = {}
+_ATOMIC_LOCKS_GUARD = threading.Lock()
+
+
+def _atomic_lock(path: str) -> threading.Lock:
+    key = os.path.abspath(path)
+    with _ATOMIC_LOCKS_GUARD:
+        return _ATOMIC_LOCKS.setdefault(key, threading.Lock())
+
+
 def atomic_write_json(path: str, data) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with fopen(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-        fsync_file(f)
-    freplace(tmp, path)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    with _atomic_lock(path):
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json",
+                                   dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+                fsync_file(f)
+            # os.replace is atomic on the same filesystem.  The temporary file
+            # is always created in the destination directory for that reason.
+            freplace(tmp, path)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
 
 def read_json(path: str):

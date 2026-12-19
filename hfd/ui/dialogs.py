@@ -6,20 +6,28 @@ existing-file conflict dialog (fix #5).
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import threading
+
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMessageBox, QPushButton, QSpinBox,
                                QDoubleSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import config, i18n, security
-from . import theme
 
 
 class SettingsDialog(QDialog):
+    sig_token_result = Signal(str)
+    sig_conn_result = Signal(str)
+    sig_hw_result = Signal(str)
+
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self.cfg = dict(cfg)
+        self.cfg.pop("token", None)
+        self.token_dirty = False
+        self._threads = []
         self.setWindowTitle(i18n.tr("settings"))
         self.setMinimumWidth(560)
         self.resize(660, 560)
@@ -68,6 +76,10 @@ class SettingsDialog(QDialog):
         self.template_hint = QLabel(i18n.tr("template_hint"))
         self.template_hint.setObjectName("muted")
         gf.addRow("", self.template_hint)
+        self.include_patterns = QLineEdit(self.cfg.get("include_patterns", ""))
+        gf.addRow(i18n.tr("include_patterns"), self.include_patterns)
+        self.exclude_patterns = QLineEdit(self.cfg.get("exclude_patterns", ""))
+        gf.addRow(i18n.tr("exclude_patterns"), self.exclude_patterns)
         self.lang = QComboBox()
         for code, name in i18n.LANGS.items():
             self.lang.addItem(name, code)
@@ -188,7 +200,7 @@ class SettingsDialog(QDialog):
         self.mmproj_pref.addItems(["F16", "BF16", "F32"])
         self.mmproj_pref.setCurrentText(
             self.cfg.get("mmproj_preference", "F16"))
-        bf.addRow(i18n.tr("auto_mmproj"), self.mmproj_pref)
+        bf.addRow(i18n.tr("mmproj_preference"), self.mmproj_pref)
         self.notify = QCheckBox(i18n.tr("notify"))
         self.notify.setChecked(bool(self.cfg.get("notify_on_finish", True)))
         bf.addRow("", self.notify)
@@ -225,10 +237,14 @@ class SettingsDialog(QDialog):
         lay.addWidget(bb)
 
         # connections
+        self.token_edit.textEdited.connect(self._token_edited)
         self.btn_test.clicked.connect(self._test_token)
         self.btn_show.clicked.connect(self._save_token)
         self.btn_conn.clicked.connect(self._test_connection)
         self.btn_detect.clicked.connect(self._detect_hw)
+        self.sig_token_result.connect(self.token_desc.setText)
+        self.sig_conn_result.connect(self.conn_result.setText)
+        self.sig_hw_result.connect(self.detect_result.setText)
 
     # ------------------------------------------------------------ handlers
     def _browse(self):
@@ -243,56 +259,95 @@ class SettingsDialog(QDialog):
         else:
             self.token_desc.setText(i18n.tr("token_desc"))
 
+    def _token_edited(self, _text):
+        self.token_dirty = True
+
     def _save_token(self):
+        # The Save button is an explicit action; OK also saves a dirty field,
+        # including an empty value which means "clear the saved token".
+        self.token_dirty = True
         ok, backend = security.save_token(self.token_edit.text())
         self._refresh_token_desc()
+        if not ok:
+            QMessageBox.warning(self, i18n.tr("settings"),
+                                i18n.tr("token_fail", err="could not save token"))
+            return
         msg = i18n.tr("token_cleared") if not self.token_edit.text().strip() \
             else ("keyring" if backend == "keyring" else i18n.tr("token_plain_warn"))
         QMessageBox.information(self, i18n.tr("settings"),
                                 msg if msg != "keyring" else i18n.tr("token_ok", name=""))
 
+    def _spawn(self, target) -> None:
+        thread = threading.Thread(target=target, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+
     def _test_token(self):
         import requests
-        tok = self.token_edit.text().strip()
+        # Read Qt values on the GUI thread, then perform network I/O away from
+        # it.  An untouched blank field uses the saved token.
+        tok = self.token_edit.text().strip() or security.load_token()
         ep = self.endpoint.text().strip() or "https://huggingface.co"
-        try:
-            r = requests.get(ep + "/api/whoami-v2",
-                             headers={"Authorization": "Bearer " + tok,
-                                      "User-Agent": "HFD-Downloader/2.0"},
-                             timeout=15)
-            if r.status_code == 200:
-                name = r.json().get("name", "?")
-                self.token_desc.setText(i18n.tr("token_ok", name=name))
-                return
-            self.token_desc.setText(i18n.tr("token_fail", err=f"HTTP {r.status_code}"))
-        except Exception as e:
-            self.token_desc.setText(i18n.tr("token_fail", err=str(e)[:120]))
+        proxy = self.proxy.text().strip()
+        proxies = {"http": proxy, "https": proxy} if proxy else {}
+
+        def worker():
+            try:
+                if not tok:
+                    msg = i18n.tr("token_fail", err="no token saved")
+                else:
+                    r = requests.get(
+                        ep + "/api/whoami-v2",
+                        headers={"Authorization": "Bearer " + tok,
+                                 "User-Agent": "HFD-Downloader/2.0",
+                                 "Accept-Encoding": "identity"},
+                        proxies=proxies, timeout=15)
+                    if r.status_code == 200:
+                        msg = i18n.tr("token_ok", name=r.json().get("name", "?"))
+                    else:
+                        msg = i18n.tr("token_fail", err=f"HTTP {r.status_code}")
+            except Exception as e:
+                msg = i18n.tr("token_fail", err=str(e)[:120])
+            self.sig_token_result.emit(msg)
+
+        self._spawn(worker)
 
     def _test_connection(self):
         import requests
         ep = self.endpoint.text().strip() or "https://huggingface.co"
-        proxies = {}
-        p = self.proxy.text().strip()
-        if p:
-            proxies = {"http": p, "https": p}
-        try:
-            r = requests.get(ep + "/api/models?limit=1", proxies=proxies, timeout=15)
-            self.conn_result.setText(i18n.tr("conn_ok") if r.status_code == 200
-                                     else f"HTTP {r.status_code}")
-        except Exception as e:
-            self.conn_result.setText(i18n.tr("conn_fail", err=str(e)[:120]))
+        proxy = self.proxy.text().strip()
+        proxies = {"http": proxy, "https": proxy} if proxy else {}
+
+        def worker():
+            try:
+                r = requests.get(ep + "/api/models?limit=1",
+                                 proxies=proxies, timeout=15)
+                msg = i18n.tr("conn_ok") if r.status_code == 200 else f"HTTP {r.status_code}"
+            except Exception as e:
+                msg = i18n.tr("conn_fail", err=str(e)[:120])
+            self.sig_conn_result.emit(msg)
+
+        self._spawn(worker)
 
     def _detect_hw(self):
-        from .. import hardware
-        hw = hardware.detect()
-        self.detect_result.setText(
-            f"VRAM: {hw.vram_gb:.1f} GB [{hw.gpu_names}]  |  "
-            f"RAM: {hw.ram_free_gb:.1f}/{hw.ram_total_gb:.1f} GB (free)")
+        def worker():
+            from .. import hardware
+            try:
+                hw = hardware.detect()
+                msg = (f"VRAM: {hw.vram_gb:.1f} GB [{hw.gpu_names}]  |  "
+                       f"RAM: {hw.ram_free_gb:.1f}/{hw.ram_total_gb:.1f} GB (free)")
+            except Exception as e:
+                msg = str(e)
+            self.sig_hw_result.emit(msg)
+
+        self._spawn(worker)
 
     def result_cfg(self) -> dict:
         cfg = dict(self.cfg)
         cfg["output_dir"] = self.outdir.text().strip() or cfg["output_dir"]
         cfg["folder_template"] = self.template.text().strip() or "{owner}/{repo}"
+        cfg["include_patterns"] = self.include_patterns.text().strip()
+        cfg["exclude_patterns"] = self.exclude_patterns.text().strip()
         cfg["language"] = self.lang.currentData() or "fa"
         cfg["auto_start_queue"] = self.auto_start.isChecked()
         cfg["existing_policy"] = self.policy.currentData() or "rename_old"
@@ -320,6 +375,8 @@ class SettingsDialog(QDialog):
         cfg["schedule_enabled"] = self.sched.isChecked()
         cfg["schedule_from"] = self.sched_from.text().strip() or "23:00"
         cfg["schedule_to"] = self.sched_to.text().strip() or "07:00"
+        cfg.pop("token", None)
+        config.validate_or_raise(cfg)
         return cfg
 
 
@@ -362,3 +419,9 @@ class ConflictDialog(QDialog):
         self.decision = decision
         self.apply_all = self.chk_all.isChecked()
         self.accept()
+
+    def reject(self):
+        # Closing the dialog (X, Escape, or Pause) must unblock the worker as
+        # a safe skip rather than leaving it waiting forever.
+        self.decision = "skip"
+        super().reject()

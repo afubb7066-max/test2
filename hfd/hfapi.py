@@ -19,6 +19,20 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")     # fix #26: never use Xet
 MIRROR_WARNING = "hf-mirror"
 
 
+def _license_from_card_or_tags(info) -> str:
+    card = getattr(info, "cardData", None)
+    if card is not None:
+        value = getattr(card, "license", "") or ""
+        if not value and hasattr(card, "get"):
+            value = card.get("license", "") or ""
+        if value:
+            return value
+    for tag in getattr(info, "tags", None) or []:
+        if isinstance(tag, str) and tag.lower().startswith("license:"):
+            return tag.split(":", 1)[1]
+    return ""
+
+
 class HfError(Exception):
     def __init__(self, message: str, status: int = 0):
         super().__init__(message)
@@ -29,7 +43,7 @@ class HfClient:
     def __init__(self, token: str = "", endpoint: str = ""):
         try:
             from huggingface_hub import HfApi
-        except ImportError as e:
+        except ImportError:
             raise HfError("huggingface_hub is not installed: pip install huggingface_hub")
         self.endpoint = (endpoint or "https://huggingface.co").strip().rstrip("/")
         self.token = (token or "").strip() or None
@@ -49,17 +63,29 @@ class HfClient:
             for entry in self.api.list_repo_tree(
                     repo_id, path_in_repo="", recursive=True,
                     revision=revision or "main", repo_type=repo_type or "model"):
-                if entry.__class__.__name__ != "RepoFile":
-                    continue
-                size = int(getattr(entry, "size", 0) or 0)
-                sha = ""
-                lfs = getattr(entry, "lfs", None)
+                if isinstance(entry, dict):
+                    if entry.get("type", "file") not in ("file", None):
+                        continue
+                    path = entry.get("path", "")
+                    size = int(entry.get("size", 0) or 0)
+                    lfs = entry.get("lfs")
+                    sha = entry.get("sha256", "") or ""
+                else:
+                    if entry.__class__.__name__ != "RepoFile":
+                        continue
+                    path = getattr(entry, "path", "")
+                    size = int(getattr(entry, "size", 0) or 0)
+                    lfs = getattr(entry, "lfs", None)
+                    sha = ""
                 if lfs is not None:
-                    sha = getattr(lfs, "sha256", None) or getattr(lfs, "oid", "") or ""
-                    size = int(getattr(lfs, "size", size) or size)
-                if sha and not sha.startswith("sha256:") and len(sha) == 64:
-                    pass
-                out.append({"path": entry.path, "size": size, "sha256": sha})
+                    if isinstance(lfs, dict):
+                        sha = lfs.get("sha256") or lfs.get("oid") or sha
+                        size = int(lfs.get("size", size) or size)
+                    else:
+                        sha = getattr(lfs, "sha256", None) or getattr(lfs, "oid", "") or sha
+                        size = int(getattr(lfs, "size", size) or size)
+                if path:
+                    out.append({"path": path, "size": size, "sha256": sha or ""})
         except HfError:
             raise
         except Exception as e:
@@ -72,10 +98,7 @@ class HfClient:
             info = self.api.model_info(repo_id, revision=revision or "main")
         except Exception as e:
             raise self._translate(e, repo_id)
-        card = getattr(info, "cardData", None)
-        license_ = ""
-        if card is not None:
-            license_ = getattr(card, "license", "") or (card.get("license", "") if hasattr(card, "get") else "")
+        license_ = _license_from_card_or_tags(info)
         return {
             "id": getattr(info, "id", repo_id),
             "sha": getattr(info, "sha", "") or "",
@@ -91,10 +114,7 @@ class HfClient:
             info = self.api.dataset_info(repo_id, revision=revision or "main")
         except Exception as e:
             raise self._translate(e, repo_id)
-        card = getattr(info, "cardData", None)
-        license_ = ""
-        if card is not None:
-            license_ = getattr(card, "license", "") or ""
+        license_ = _license_from_card_or_tags(info)
         return {"id": getattr(info, "id", repo_id), "license": license_,
                 "downloads": getattr(info, "downloads", 0) or 0,
                 "gated": bool(getattr(info, "gated", False)),
@@ -103,23 +123,19 @@ class HfClient:
     def search_models(self, query: str, gguf_only: bool = True,
                       limit: int = 50) -> list:
         """In-app model search (professional feature #1)."""
-        kwargs = dict(search=query or "", limit=limit)
+        kwargs = dict(search=query or "", limit=limit, sort="downloads")
         if gguf_only:
             kwargs["filter"] = "gguf"
         try:
             models = list(self.api.list_models(**kwargs))
         except Exception as e:
             raise self._translate(e, query)
-        # sort by downloads, newest hub versions use "-downloads" for desc
-        def dl(m):
-            return getattr(m, "downloads", 0) or 0
-        models.sort(key=dl, reverse=True)
+        # The Hub performs the download sort server-side.  Keeping the client
+        # side sort as a stable fallback also helps older hub implementations.
+        models.sort(key=lambda m: getattr(m, "downloads", 0) or 0, reverse=True)
         out = []
         for m in models:
-            card = getattr(m, "cardData", None)
-            license_ = ""
-            if card is not None:
-                license_ = getattr(card, "license", "") or ""
+            license_ = _license_from_card_or_tags(m)
             out.append({
                 "id": getattr(m, "id", ""),
                 "downloads": getattr(m, "downloads", 0) or 0,
