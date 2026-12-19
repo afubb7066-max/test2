@@ -55,6 +55,42 @@ def test_atomic_json_has_no_shared_tmp_file(tmp_path):
     assert not list(tmp_path.glob(".tmp-*"))
 
 
+def test_fsync_errors_are_not_silently_ignored(tmp_path, monkeypatch):
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"data")
+
+    def fail(_fd):
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(fsutil.os, "fsync", fail)
+    with path.open("rb") as handle:
+        with pytest.raises(OSError, match="simulated fsync failure"):
+            fsutil.fsync_file(handle)
+
+
+def test_structured_log_record_preserves_level_and_context(tmp_path):
+    records = []
+    legacy = []
+    eng = Engine(lambda: {}, {"log_record": records.append, "log": legacy.append},
+                 str(tmp_path / "tasks.json"))
+    eng._log("rate limited", level="warning", path="model.gguf", host="cdn.test")
+    assert records[0]["level"] == "warning"
+    assert records[0]["path"] == "model.gguf"
+    assert records[0]["host"] == "cdn.test"
+    assert legacy == []
+    eng.shutdown()
+
+
+def test_network_log_redaction_removes_signed_url_secrets():
+    from hfd.engine import _redact_log_text
+    text = _redact_log_text(
+        "https://user:pass@cdn.test/file?Signature=secret&Token=abc")
+    assert "secret" not in text
+    assert "abc" not in text
+    assert "user:pass" not in text
+    assert "cdn.test" in text
+
+
 def test_safe_join_rejects_absolute_paths_before_stripping(tmp_path):
     with pytest.raises(fsutil.UnsafePath):
         fsutil.safe_join(str(tmp_path), "/etc/passwd")
@@ -491,3 +527,157 @@ def test_valid_saved_chunk_layout_survives_setting_change(tmp_path):
     assert seen[0][0][2] == saved_size
     assert open(final, "rb").read() == DATA
     _eng.shutdown()
+
+
+def test_pause_saves_latest_chunk_progress(tmp_path):
+    _eng, _task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
+    job._resolve = lambda: ("http://cdn.test/file.bin", "x", False)
+    job._probe = lambda _url, _same=True: (len(DATA), True)
+
+    def finish_chunks(saved_chunks, _idx, fh, _errors, _range_ok):
+        for chunk in saved_chunks:
+            chunk[2] = chunk[1] - chunk[0] + 1
+        fh.seek(0)
+        fh.write(DATA)
+        job.stop.set()
+
+    job._chunk_worker = finish_chunks
+    part = job._part_path()
+    state_path = job._state_path()
+    final = job._final_path()
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    assert job._download(part, state_path, final) == "paused"
+    saved = json.loads(open(state_path, encoding="utf-8").read())
+    assert saved["chunks"][0][2] == len(DATA)
+    _eng.shutdown()
+
+
+def test_fsync_failure_does_not_save_complete_resume_state(tmp_path, monkeypatch):
+    eng, _task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
+    job._resolve = lambda: ("http://cdn.test/file.bin", "x", False)
+    job._probe = lambda _url, _same=True: (len(DATA), True)
+
+    def finish_chunks(saved_chunks, _idx, fh, _errors, _range_ok):
+        for chunk in saved_chunks:
+            chunk[2] = chunk[1] - chunk[0] + 1
+        fh.seek(0)
+        fh.write(DATA)
+
+    job._chunk_worker = finish_chunks
+    real_fsync = fsutil.fsync_file
+
+    def fail_part_fsync(fh):
+        if str(getattr(fh, "name", "")).endswith(".part"):
+            raise OSError("simulated data fsync failure")
+        return real_fsync(fh)
+
+    monkeypatch.setattr(fsutil, "fsync_file", fail_part_fsync)
+    part = job._part_path()
+    state_path = job._state_path()
+    final = job._final_path()
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    assert job._download(part, state_path, final) == "failed"
+    with open(state_path, encoding="utf-8") as handle:
+        saved = json.load(handle)
+    assert saved["chunks"][0][2] == 0
+    eng.shutdown()
+
+
+def test_pause_during_mkdir_does_not_create_zero_size_file(tmp_path, monkeypatch):
+    eng, _task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
+    job.spec.size = 0
+    final = job._final_path()
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    real_makedirs = fsutil.fmakedirs
+
+    def pause_after_makedirs(path):
+        real_makedirs(path)
+        job.stop.set()
+
+    monkeypatch.setattr(fsutil, "fmakedirs", pause_after_makedirs)
+    assert job._run_inner() == "paused"
+    assert not os.path.exists(final)
+    eng.shutdown()
+
+
+def test_auto_connection_tuner_trial_revert_and_error():
+    from hfd.engine import AutoConnectionTuner
+    changes = []
+    tuner = AutoConnectionTuner(
+        initial=8, max_connections=32, window=6, cooldown=40,
+        clock=lambda: 0, on_change=lambda *args: changes.append(args))
+    assert tuner.sample(600, now=6) == 12       # start a trial
+    assert tuner.sample(1200, now=12) == 8      # no 10% gain: revert
+    assert tuner.on_error("429", now=13) == 8   # cooldown is active
+    assert tuner.on_error("reset", now=53) == 6 # 25% reduction after cooldown
+    assert changes[0][:2] == (8, 12)
+    assert changes[1][:2] == (12, 8)
+
+    improving = AutoConnectionTuner(
+        initial=8, max_connections=32, window=6, clock=lambda: 0)
+    assert improving.sample(600, now=6) == 12
+    assert improving.sample(1320, now=12) == 16  # 20% gain: keep and grow
+
+
+def test_connection_slot_stays_held_for_response_body(tmp_path):
+    sem = ConnectionLimiter(1)
+    observed = []
+
+    class ObservingResponse(FakeResponse):
+        def iter_content(self, _block_size):
+            observed.append(sem.active)
+            yield DATA
+
+    response = ObservingResponse(206, DATA, {
+        "Content-Range": f"bytes 0-{len(DATA) - 1}/{len(DATA)}"})
+    session = FakeSession([response])
+    eng, _task, job = bare_job(tmp_path, session, sem)
+    part = tmp_path / "out" / "part"
+    with open(part, "wb") as fh:
+        fh.truncate(len(DATA))
+        job._fh = fh
+        job._download_chunk(job.spec.chunks[0], fh, [], True)
+        job._fh = None
+    assert observed == [1]
+    assert sem.active == 0
+    eng.shutdown()
+
+
+def test_periodic_state_save_does_not_hold_write_lock_during_fsync(tmp_path, monkeypatch):
+    from hfd import engine as engine_module
+    _eng, _task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
+
+    class TrackingLock:
+        entered = 0
+
+        def __enter__(self):
+            self.entered += 1
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    job._wlock = TrackingLock()
+    job._fh = object()
+    observed = []
+    monkeypatch.setattr(engine_module.fsutil, "fsync_file",
+                        lambda _fh: observed.append(job._wlock.entered))
+    job._maybe_save_state(force=True)
+    assert observed and set(observed) == {0}
+    _eng.shutdown()
+
+
+def test_pause_closes_active_response(tmp_path):
+    eng, task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
+    response = FakeResponse()
+    job._register_response(response)
+    eng._register_job(job)
+    eng.tasks = [task]
+    task.state = "Running"
+    eng.pause_task(task.id)
+    assert response.closed
+    assert task.stop.is_set()
+    eng._unregister_job(job)
+    eng.shutdown()

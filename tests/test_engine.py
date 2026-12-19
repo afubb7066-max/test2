@@ -14,7 +14,6 @@ Engine tests with a LOCAL HTTP server (no HF access needed):
 import hashlib
 import http.server
 import os
-import shutil
 import sys
 import threading
 import time

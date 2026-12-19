@@ -9,12 +9,14 @@ Levels (matching the original request):
            memory (mmap / heavy offload) can run it, and it will be very slow
 
 Estimates include a KV-cache approximation (context length aware), use FREE
-RAM (not total), and reserve room for the OS.
+RAM (not total) for ordinary models, and reserve room for the OS.  The optional
+MoE soft-offload estimate is separately marked when it relies on total RAM.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import re
 
 from . import quant as qmod
 
@@ -34,6 +36,9 @@ class FitInput:
     vram_reserve_gb: float = 0.5
     params_b: float = 0.0           # total params (0 = unknown)
     active_b: float = 0.0           # active params for MoE (0 = unknown)
+    # Identifies MoE models for KV estimation.  This is opt-in for direct
+    # callers; annotate_groups derives it from the model name as well.
+    moe: bool = False
     # Optional explicit KV parameter count.  The UI sets this to total params
     # for MoE models; the fallback keeps compatibility with old direct users
     # of FitInput while ensuring the application does not use active experts
@@ -45,13 +50,18 @@ def estimate_kv_gb(fi: FitInput) -> float:
     """Estimate KV cache from total model parameters and context length.
 
     KV cache depends on layers/heads, not on the number of active MoE experts.
-    ``kv_params_b`` lets the UI explicitly provide that total.  The legacy
-    active-parameter fallback is retained only for old direct callers which
-    construct FitInput themselves; ``annotate_groups`` always sets the correct
-    total value.
+    ``kv_params_b`` lets the UI explicitly provide that total.  Explicit MoE
+    callers also use total parameters; the legacy active-parameter fallback is
+    retained only for old non-MoE direct callers.  ``annotate_groups`` always
+    sets the correct total value.
     """
     p = fi.kv_params_b or fi.params_b
-    if not fi.kv_params_b and fi.active_b:
+    if fi.moe and fi.params_b and not fi.kv_params_b:
+        # An explicit MoE caller must not underestimate the model's KV cache
+        # by using only the experts active for one token.  Keep the legacy
+        # active-parameter fallback for old non-MoE direct callers.
+        p = fi.params_b
+    elif not fi.kv_params_b and fi.active_b:
         p = fi.active_b
     if p <= 0:
         return 0.0
@@ -71,11 +81,17 @@ def usable_memory(fi: FitInput) -> tuple:
 
 
 def fit_level(size_gb: float, fi: FitInput) -> tuple:
-    """Returns (level, need_gb, kv_gb)."""
+    """Return ``(level, need_gb, kv_gb)``.
+
+    MoE's optional soft-offload assessment can use total RAM as a secondary
+    estimate.  ``annotate_groups`` adds a warning when currently free RAM is
+    insufficient, so the result is not presented as a guarantee.
+    """
     kv = estimate_kv_gb(fi)
     overhead = 0.6                      # runtime buffers, activations
     need = size_gb + kv + overhead
     vram, ram = usable_memory(fi)
+    ram_total_usable = max(0.0, fi.ram_total_gb - fi.ram_reserve_gb)
 
     if fi.unified:
         total = vram                     # one pool of memory
@@ -88,11 +104,16 @@ def fit_level(size_gb: float, fi: FitInput) -> tuple:
             return GREEN, need, kv
         if need <= vram + ram:
             return YELLOW, need, kv
+        if fi.moe and need <= vram + ram_total_usable:
+            return YELLOW, need, kv
         return RED, need, kv
 
-    # CPU-only
+    # CPU-only: ordinary models require free RAM; MoE can receive the same
+    # explicitly warned soft-offload assessment.
     if need <= ram:
         return GREEN, need, kv
+    if fi.moe and need <= ram_total_usable:
+        return YELLOW, need, kv
     return RED, need, kv
 
 
@@ -119,17 +140,24 @@ def pick_badges(runnable: list, usable_total_gb: float) -> tuple:
     return best[0], ""
 
 
+def _name_is_moe(name: str) -> bool:
+    return bool(re.search(
+        r"(?:\d+\s*[xX]\s*\d+(?:\.\d+)?\s*[Bb](?![A-Za-z0-9])|"
+        r"[Aa]\d+(?:\.\d+)?\s*[Bb](?![A-Za-z0-9]))", name or ""))
+
+
 def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
     """Attach fit levels and per-scope badges to quant groups.
 
     Parameter count is estimated from the model name first and from GGUF size
-    as a fallback.  mmproj/LoRA artifacts never contribute a model KV cache.
-    Each scope gets independent badges because the user normally downloads one
-    version of a repository.
+    as a fallback.  mmproj/LoRA/MTP/imatrix artifacts never contribute a model
+    KV cache or a model-quality badge.  Each scope gets independent badges
+    because the user normally downloads one version of a repository.
     """
     base_total, base_active = fi.params_b, fi.active_b
     if base_total <= 0:
         base_total, base_active = qmod.params_from_name(model_name)
+    moe_model = bool(fi.moe or base_active > 0 or _name_is_moe(model_name))
     if base_total > 0:
         # Preserve the old convenience side effect for callers which inspect
         # FitInput after annotation, while using the correct total for KV.
@@ -142,6 +170,19 @@ def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
     for g in groups:
         kind = g.get("kind", "other")
         label = g.get("base_label", g.get("label", ""))
+        is_auxiliary = kind in ("mtp", "imatrix")
+        if is_auxiliary:
+            # Keep these files selectable in the raw tree, but do not present
+            # them as a base-model quant or include them in best/balanced badges.
+            g["fit_level"] = ""
+            g["need_gb"] = g.get("size", 0) / (1024 ** 3) + 0.6
+            g["kv_gb"] = 0.0
+            g["params_b"] = 0.0
+            g["fit_warning"] = ""
+            g["badge"] = ""
+            results.append(g)
+            continue
+
         is_lora = kind == "lora" or str(label).lower().startswith("lora:")
         total, active = base_total, base_active
         if total <= 0 and kind in ("quant", "other") and not is_lora:
@@ -149,18 +190,25 @@ def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
             active = 0.0
 
         group_fi = replace(fi, params_b=total, active_b=active,
-                           kv_params_b=total)
-        if kind in ("mmproj", "lora", "file") or is_lora:
+                           kv_params_b=total, moe=moe_model)
+        is_adapter = kind in ("mmproj", "lora", "file") or is_lora
+        if is_adapter:
             # Adapters/projectors need their own memory, but not the base
             # model's KV cache.
             group_fi = replace(group_fi, params_b=0.0, active_b=0.0,
                                kv_params_b=0.0, kv_per_b=0.0)
         level, need, kv = fit_files(g["size"], group_fi)
-        if kind in ("mmproj", "lora", "file") or is_lora:
+        if is_adapter:
             kv = 0.0
+        warning = ""
+        if moe_model and level == YELLOW and not fi.unified:
+            vram_free, ram_free = usable_memory(fi)
+            if need > vram_free + ram_free:
+                warning = "low_free_ram"
         g["fit_level"] = level
         g["need_gb"] = need
         g["kv_gb"] = kv
+        g["fit_warning"] = warning
         g["params_b"] = total if kind in ("quant", "other") and not is_lora else 0.0
         if level in (GREEN, YELLOW) and kind in ("quant", "other") and not is_lora:
             size_gb = g["size"] / (1024 ** 3)

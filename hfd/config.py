@@ -33,10 +33,15 @@ DEFAULTS = {
     # network
     "hf_endpoint": "https://huggingface.co",
     "proxy": "",
-    "max_connections": 12,                      # global cap (fix #9)
+    "max_connections": 32,                      # global cap (fix #9)
+    "max_connections_per_file": 32,             # auto-tuner per-file ceiling
+    "auto_connections": True,                   # adaptive per-file connections
+    "auto_connections_window": 6.0,
+    "auto_connections_threshold": 0.10,
+    "auto_connections_cooldown": 40.0,
     "parallel_files": 3,                        # files downloaded concurrently (fix #9)
     "max_parallel_tasks": 2,
-    "chunks_per_file": 4,
+    "chunks_per_file": 4,                       # fixed mode when auto is off
     "chunk_size_mb": 32,                        # fix #7: 32 MiB, configurable
     "speed_limit_mbps": 0,                      # 0 = unlimited
     "verify_sha256": True,
@@ -230,6 +235,12 @@ def validate_settings(cfg: dict) -> list:
         value = str(cfg.get(key, "") or "")
         if not re.match(r"^(?:[01]?\d|2[0-3]):[0-5]\d$", value):
             errors.append(f"{key} must be a valid HH:MM time")
+    for key in ("max_connections", "max_connections_per_file"):
+        try:
+            if int(cfg.get(key, 1)) < 1:
+                errors.append(f"{key} must be at least 1")
+        except (TypeError, ValueError):
+            errors.append(f"{key} must be an integer")
     return errors
 
 

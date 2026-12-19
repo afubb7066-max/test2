@@ -41,6 +41,11 @@ MMPROJ_RE = re.compile(r"(?<![A-Za-z0-9])mmproj(?![A-Za-z0-9])", re.IGNORECASE)
 # this expression deliberately broad: common names include lora-adapter-F16,
 # MyLoRA-LoRA and adapter-lora-Q4_K_M.
 LORA_RE = re.compile(r"lora", re.IGNORECASE)
+# Auxiliary GGUF artifacts are not alternative quantizations of the base
+# model.  In particular, mtp draft files and imatrix calibration files must
+# never contribute to a model quant group's size or "best" badge.
+_MTP_RE = re.compile(r"(?:^|[-_.])mtp(?:[-_.]|$)", re.IGNORECASE)
+_IMATRIX_RE = re.compile(r"(?:^|[-_.])imatrix(?:[-_.]|$)", re.IGNORECASE)
 
 # quality rank 0..100 (higher = better) — fix #17
 QUALITY_RANK = {
@@ -102,7 +107,7 @@ def detect_quant(name: str) -> str:
 
 def mmproj_variant(path: str) -> str:
     """Return mmproj variant label ('F16', 'BF16', '', ...) or '' when not mmproj."""
-    base = os.path.basename(path)
+    base = os.path.basename(path.replace("\\", "/"))
     if not MMPROJ_RE.search(base):
         return ""
     m = QUANT_RE.search(strip_shard(base))
@@ -127,14 +132,36 @@ def _explicit_lora_name(base: str) -> bool:
                           low, re.IGNORECASE))
 
 
+def _auxiliary_kind(path: str) -> str:
+    """Return ``mtp``/``imatrix`` for auxiliary artifacts, otherwise ``''``.
+
+    Both the basename and folder components are inspected: repositories often
+    use ``mtp/model.gguf`` or ``imatrix/model-Q4_K_M.gguf`` as well as
+    ``model-mtp-Q8_0.gguf``.
+    """
+    normalized = path.replace("\\", "/")
+    base = os.path.basename(normalized).lower()
+    if base.startswith(("mtp-", "mtp_", "mtp.")) or _MTP_RE.search(base):
+        return "mtp"
+    if base.startswith(("imatrix-", "imatrix_", "imatrix.")) or _IMATRIX_RE.search(base):
+        return "imatrix"
+    for component in normalized.lower().split("/")[:-1]:
+        if component == "mtp" or component.startswith(("mtp-", "mtp_", "mtp.")):
+            return "mtp"
+        if component == "imatrix" or component.startswith(("imatrix-", "imatrix_", "imatrix.")):
+            return "imatrix"
+    return ""
+
+
 def group_for_file(path: str) -> tuple:
     """Classify a repo file.
 
     Returns (kind, group_label, rank) where kind is one of:
-      'mmproj', 'lora', 'quant', 'other', 'file'
-    rank is a float for sorting (higher = better quality).
+      'mmproj', 'lora', 'quant', 'mtp', 'imatrix', 'other', 'file'
+    rank is a float for sorting (higher = better quality).  Auxiliary kinds
+    have rank zero and are never model-quantization candidates.
     """
-    base = os.path.basename(path)
+    base = os.path.basename(path.replace("\\", "/"))
     low = base.lower()
 
     mm = mmproj_variant(path)
@@ -154,6 +181,13 @@ def group_for_file(path: str) -> tuple:
         # ``other`` category but give it a LoRA-specific identity so it still
         # cannot be merged with model-F16/model-Q4 groups.
         return "other", "lora:" + base, 90
+
+    auxiliary = _auxiliary_kind(path)
+    if auxiliary:
+        # Keep different draft/calibration artifacts separate, but shards of
+        # the same artifact belong to one group just like model quant shards.
+        artifact = strip_shard(base)
+        return auxiliary, f"{auxiliary}:{artifact}", 0
 
     q = detect_quant(base)
     if not q:
@@ -264,7 +298,7 @@ def scope_of(path: str, kind: str, label: str) -> str:
     if not dirs:
         return ""
     parts = dirs.split("/")
-    if kind in ("quant", "mmproj", "lora"):
+    if kind in ("quant", "mmproj", "lora", "mtp", "imatrix"):
         parts = [p for p in parts if not _quant_component(p)]
     return "/".join(parts)
 
@@ -328,7 +362,8 @@ def classify_files(files: list) -> dict:
             shown = g["scope"] if g["scope"] else "root"
             g["label"] = f'{g["base_label"]} [{shown}]'
 
-    order = {"quant": 0, "lora": 1, "mmproj": 2, "other": 3, "file": 4}
+    order = {"quant": 0, "lora": 1, "mmproj": 2,
+             "mtp": 3, "imatrix": 4, "other": 5, "file": 6}
     out = sorted(groups.values(),
                  key=lambda g: (order[g["kind"]], -g["size"],
                                 g.get("scope", ""), g["label"]))

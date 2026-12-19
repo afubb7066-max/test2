@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMessageBox, QPushButton, QSpinBox,
                                QDoubleSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import config, i18n, security
+from . import theme
 
 
 class SettingsDialog(QDialog):
@@ -124,8 +125,15 @@ class SettingsDialog(QDialog):
         nf.addRow("", self.conn_result)
         self.max_conn = QSpinBox()
         self.max_conn.setRange(1, 64)
-        self.max_conn.setValue(int(self.cfg.get("max_connections", 12)))
+        self.max_conn.setValue(int(self.cfg.get("max_connections", 32)))
         nf.addRow(i18n.tr("max_connections"), self.max_conn)
+        self.max_conn_file = QSpinBox()
+        self.max_conn_file.setRange(1, 64)
+        self.max_conn_file.setValue(int(self.cfg.get("max_connections_per_file", 32)))
+        nf.addRow(i18n.tr("max_connections_per_file"), self.max_conn_file)
+        self.auto_conn = QCheckBox(i18n.tr("auto_connections"))
+        self.auto_conn.setChecked(bool(self.cfg.get("auto_connections", True)))
+        nf.addRow("", self.auto_conn)
         self.par_files = QSpinBox()
         self.par_files.setRange(1, 16)
         self.par_files.setValue(int(self.cfg.get("parallel_files", 3)))
@@ -242,11 +250,22 @@ class SettingsDialog(QDialog):
         self.btn_show.clicked.connect(self._save_token)
         self.btn_conn.clicked.connect(self._test_connection)
         self.btn_detect.clicked.connect(self._detect_hw)
+        self.auto_conn.toggled.connect(self._auto_conn_toggled)
+        self._auto_conn_toggled(self.auto_conn.isChecked())
         self.sig_token_result.connect(self.token_desc.setText)
         self.sig_conn_result.connect(self.conn_result.setText)
         self.sig_hw_result.connect(self.detect_result.setText)
+        for widget in (self.token_edit, self.outdir, self.template,
+                       self.include_patterns, self.exclude_patterns, self.endpoint,
+                       self.proxy, self.sched_from, self.sched_to, self.mmproj_pref):
+            widget.setLayoutDirection(Qt.LeftToRight)
+        theme.apply_text_direction(self, i18n.language())
 
     # ------------------------------------------------------------ handlers
+    def _auto_conn_toggled(self, checked: bool):
+        self.chunks_file.setEnabled(not checked)
+        self.max_conn_file.setEnabled(checked)
+
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, i18n.tr("output_dir"),
                                              self.outdir.text() or "")
@@ -355,6 +374,8 @@ class SettingsDialog(QDialog):
         cfg["hf_endpoint"] = self.endpoint.text().strip() or "https://huggingface.co"
         cfg["proxy"] = self.proxy.text().strip()
         cfg["max_connections"] = self.max_conn.value()
+        cfg["max_connections_per_file"] = self.max_conn_file.value()
+        cfg["auto_connections"] = self.auto_conn.isChecked()
         cfg["parallel_files"] = self.par_files.value()
         cfg["chunks_per_file"] = self.chunks_file.value()
         cfg["chunk_size_mb"] = self.chunk_size.value()
@@ -393,7 +414,7 @@ class ConflictDialog(QDialog):
 
         lay = QVBoxLayout(self)
         msg = QLabel(i18n.tr("conflict_text",
-                             name=file_path,
+                             name=theme.ltr_isolate(file_path),
                              local=i18n.fmt_size(local_size),
                              remote=i18n.fmt_size(remote_size)))
         msg.setWordWrap(True)
@@ -414,6 +435,7 @@ class ConflictDialog(QDialog):
         btn_over.clicked.connect(lambda: self._done("overwrite"))
         btn_both.clicked.connect(lambda: self._done("rename_old"))
         btn_skip.clicked.connect(lambda: self._done("skip"))
+        theme.apply_text_direction(self, i18n.language())
 
     def _done(self, decision: str):
         self.decision = decision
