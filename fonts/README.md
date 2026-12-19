@@ -1,16 +1,22 @@
 # fonts (Vazirmatn)
 
-فونت‌های وزیرمتن به دلیل حجم باینری در مخزن گیت‌هاب آپلود نشده‌اند.
+The official **Vazirmatn** Regular and Bold TTF files are bundled in this
+repository, so Windows EXE builds do not need a network download:
 
-- برنامه بدون این فایل‌ها هم درست کار می‌کند و به‌طور خودکار از فونت سیستم (Vazirmatn نصب‌شده، IRANSans، Segoe UI یا Tahoma) استفاده می‌کند (`hfd/ui/theme.py::_load_font`).
-- برای فونت اصلی، دو فایل زیر را از مخزن رسمی دانلود و در همین پوشه قرار دهید:
-  - `Vazirmatn-Regular.ttf`
-  - `Vazirmatn-Bold.ttf`
-  - https://github.com/rastikerdar/vazirmatn/releases
+- `Vazirmatn-Regular.ttf`
+- `Vazirmatn-Bold.ttf`
+- `OFL.txt` — the SIL Open Font License
 
-## English
+Both build paths already include this directory with PyInstaller's
+`--add-data "fonts;fonts"` option (`.github/workflows/windows-exe-release.yml`
+and `build_exe_windows.bat`). The theme loader falls back to an installed
+system font only if a bundled file cannot be loaded.
 
-The Vazirmatn TTF files are not stored in this repository (binary size).
-The app falls back to system fonts automatically. To use the bundled font,
-put `Vazirmatn-Regular.ttf` and `Vazirmatn-Bold.ttf` in this folder from
-https://github.com/rastikerdar/vazirmatn/releases
+Upstream: https://github.com/rastikerdar/vazirmatn
+
+## فارسی
+
+فونت‌های رسمی وزیرمتن (Regular و Bold) همراه برنامه و بیلد ویندوز بسته‌بندی
+شده‌اند و نیازی به دانلود در زمان build نیست. مجوز SIL Open Font License در
+`OFL.txt` قرار دارد. در صورت خرابی یا نبود فایل، تم از فونت سیستم fallback
+می‌کند.

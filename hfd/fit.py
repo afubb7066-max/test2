@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 import re
 
 from . import quant as qmod
+from . import gguf as gguf_mod
 
 GREEN, YELLOW, RED = "green", "yellow", "red"
 
@@ -44,10 +45,19 @@ class FitInput:
     # of FitInput while ensuring the application does not use active experts
     # to underestimate KV cache.
     kv_params_b: float = 0.0
+    # Preferred application path: bytes of K+V cache for one token, derived
+    # from GGUF n_layer/n_head_kv/head_dim rather than weight parameters.
+    kv_bytes_per_token: float = 0.0
+    kv_estimate_source: str = ""
 
 
 def estimate_kv_gb(fi: FitInput) -> float:
-    """Estimate KV cache from total model parameters and context length.
+    """Estimate KV cache from GGUF dimensions, with legacy fallback.
+
+    GGUF metadata is authoritative whenever it is available.  The parameter
+    formula remains only for old direct callers and for repositories where a
+    bounded metadata Range request was unavailable; the source is recorded on
+    each annotated group so the UI can distinguish the two cases.
 
     KV cache depends on layers/heads, not on the number of active MoE experts.
     ``kv_params_b`` lets the UI explicitly provide that total.  Explicit MoE
@@ -55,6 +65,8 @@ def estimate_kv_gb(fi: FitInput) -> float:
     retained only for old non-MoE direct callers.  ``annotate_groups`` always
     sets the correct total value.
     """
+    if fi.kv_bytes_per_token > 0:
+        return fi.kv_bytes_per_token * max(512, fi.context_tokens) / (1024 ** 3)
     p = fi.kv_params_b or fi.params_b
     if fi.moe and fi.params_b and not fi.kv_params_b:
         # An explicit MoE caller must not underestimate the model's KV cache
@@ -147,20 +159,19 @@ def _name_is_moe(name: str) -> bool:
 
 
 def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
-    """Attach fit levels and per-scope badges to quant groups.
+    """Attach fit levels, GGUF KV estimates and per-scope badges.
 
-    Parameter count is estimated from the model name first and from GGUF size
-    as a fallback.  mmproj/LoRA/MTP/imatrix artifacts never contribute a model
-    KV cache or a model-quality badge.  Each scope gets independent badges
-    because the user normally downloads one version of a repository.
+    GGUF metadata is preferred for every base-model group.  Parameter counts
+    are retained only as a compatibility fallback when no bounded metadata
+    read was possible; mmproj/LoRA/MTP/imatrix artifacts never contribute a
+    model KV cache or a model-quality badge.
     """
     base_total, base_active = fi.params_b, fi.active_b
     if base_total <= 0:
         base_total, base_active = qmod.params_from_name(model_name)
-    moe_model = bool(fi.moe or base_active > 0 or _name_is_moe(model_name))
+    name_moe = _name_is_moe(model_name)
     if base_total > 0:
-        # Preserve the old convenience side effect for callers which inspect
-        # FitInput after annotation, while using the correct total for KV.
+        # Preserve the old convenience side effect for direct callers.
         fi.params_b = base_total
         fi.active_b = base_active
         fi.kv_params_b = base_total
@@ -172,13 +183,14 @@ def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
         label = g.get("base_label", g.get("label", ""))
         is_auxiliary = kind in ("mtp", "imatrix")
         if is_auxiliary:
-            # Keep these files selectable in the raw tree, but do not present
-            # them as a base-model quant or include them in best/balanced badges.
             g["fit_level"] = ""
             g["need_gb"] = g.get("size", 0) / (1024 ** 3) + 0.6
             g["kv_gb"] = 0.0
             g["params_b"] = 0.0
             g["fit_warning"] = ""
+            g["fit_moe"] = False
+            g["fit_offload"] = False
+            g["kv_estimate_source"] = ""
             g["badge"] = ""
             results.append(g)
             continue
@@ -189,19 +201,33 @@ def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
             total = qmod.params_from_size(g.get("size", 0), label)
             active = 0.0
 
-        group_fi = replace(fi, params_b=total, active_b=active,
-                           kv_params_b=total, moe=moe_model)
+        metadata = g.get("gguf_metadata") or {}
+        per_token = float(g.get("kv_bytes_per_token", 0) or 0)
+        if per_token <= 0 and metadata:
+            per_token = float(gguf_mod.kv_bytes_per_token(metadata))
+        group_moe = bool(fi.moe or g.get("moe", False) or
+                         metadata.get("moe", False) or base_active > 0 or name_moe)
+        source = "gguf" if per_token > 0 else "parameters"
+        if per_token <= 0 and g.get("gguf_metadata_error"):
+            source = "unavailable"
+        group_fi = replace(
+            fi, params_b=total, active_b=active,
+            kv_params_b=total if per_token <= 0 else 0.0,
+            kv_per_b=fi.kv_per_b if per_token <= 0 else 0.0,
+            kv_bytes_per_token=per_token, moe=group_moe,
+            kv_estimate_source=source)
         is_adapter = kind in ("mmproj", "lora", "file") or is_lora
         if is_adapter:
             # Adapters/projectors need their own memory, but not the base
             # model's KV cache.
             group_fi = replace(group_fi, params_b=0.0, active_b=0.0,
-                               kv_params_b=0.0, kv_per_b=0.0)
+                               kv_params_b=0.0, kv_per_b=0.0,
+                               kv_bytes_per_token=0.0, kv_estimate_source="")
         level, need, kv = fit_files(g["size"], group_fi)
         if is_adapter:
             kv = 0.0
         warning = ""
-        if moe_model and level == YELLOW and not fi.unified:
+        if group_moe and level == YELLOW and not fi.unified:
             vram_free, ram_free = usable_memory(fi)
             if need > vram_free + ram_free:
                 warning = "low_free_ram"
@@ -209,6 +235,10 @@ def annotate_groups(groups: list, fi: FitInput, model_name: str = "") -> list:
         g["need_gb"] = need
         g["kv_gb"] = kv
         g["fit_warning"] = warning
+        g["fit_moe"] = group_moe
+        g["fit_offload"] = bool(group_moe and level == YELLOW and
+                                not is_adapter and not fi.unified)
+        g["kv_estimate_source"] = group_fi.kv_estimate_source
         g["params_b"] = total if kind in ("quant", "other") and not is_lora else 0.0
         if level in (GREEN, YELLOW) and kind in ("quant", "other") and not is_lora:
             size_gb = g["size"] / (1024 ** 3)

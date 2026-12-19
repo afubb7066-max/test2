@@ -15,7 +15,9 @@ from . import config
 LANGS = {"fa": "فارسی", "en": "English"}
 _RTL = {"fa"}
 
-_lang = "fa"
+# The entry point selects the saved language explicitly.  Importing this
+# module must not initialize Persian or otherwise change global UI state.
+_lang = "en"
 _strings = {}
 
 
@@ -123,8 +125,10 @@ _EN = {
     "conn_ok": "Connection OK.",
     "conn_fail": "Connection failed: {err}",
     "max_connections": "Max total connections",
-    "max_connections_per_file": "Max connections per file",
-    "auto_connections": "Tune connections automatically for each file",
+    "max_connections_per_file": "Max connections per file (legacy)",
+    "max_connections_per_task": "Max total connections per task",
+    "auto_connections": "Tune total task connections automatically",
+    "auto_connections_limited": "Automatic tuning is disabled while a speed limit is active.",
     "parallel_files": "Files in parallel",
     "chunks_per_file": "Connections per file",
     "chunk_size": "Chunk size (MB)",
@@ -150,6 +154,16 @@ _EN = {
     "manual_ram": "RAM override (GB, 0 = auto)",
     "auto_detect": "Auto-detect again",
     "verify_sha": "Verify SHA256 in background",
+    "verify_sha_max": "Skip SHA256 above (MB, 0 = verify all)",
+    "sha256": "SHA256",
+    "verify_not_requested": "—",
+    "verify_pending": "pending",
+    "verify_verifying": "verifying {pct:.0f}%",
+    "verify_verified": "OK",
+    "verify_failed": "failed",
+    "verify_disabled": "off",
+    "verify_unavailable": "no hash",
+    "verify_skipped_large": "skipped (large file)",
     "save_link_file": "Save a source link file next to each model (huggingface-link.txt)",
     "rebuild_link": "Rebuild link file",
     "notify": "Notify when the queue finishes",
@@ -189,6 +203,7 @@ _EN = {
     "log_save": "Save log...",
     "log_save_failed": "Could not save log: {err}",
     "fit_warning_low_ram": "(current free RAM is low; offloading may require freeing RAM or using disk)",
+    "fit_warning_moe": "MoE yellow result: use llama.cpp --n-cpu-moe N or -ot to offload expert layers to CPU RAM; this is slower and needs enough RAM.",
 }
 
 
@@ -297,8 +312,10 @@ _FA = {
     "conn_ok": "اتصال برقرار است.",
     "conn_fail": "اتصال ناموفق: {err}",
     "max_connections": "سقف کل اتصال‌ها",
-    "max_connections_per_file": "حداکثر اتصال برای هر فایل",
-    "auto_connections": "تنظیم خودکار تعداد اتصال برای هر فایل",
+    "max_connections_per_file": "حداکثر اتصال برای هر فایل (قدیمی)",
+    "max_connections_per_task": "حداکثر کل اتصال‌ها برای هر تسک",
+    "auto_connections": "تنظیم خودکار کل اتصال‌های هر تسک",
+    "auto_connections_limited": "تنظیم خودکار هنگام فعال بودن محدودیت سرعت غیرفعال است.",
     "parallel_files": "تعداد فایل هم‌زمان",
     "chunks_per_file": "اتصال برای هر فایل",
     "chunk_size": "اندازه‌ی قطعه (مگابایت)",
@@ -324,6 +341,16 @@ _FA = {
     "manual_ram": "تعیین دستی RAM (گیگابایت، ۰ = خودکار)",
     "auto_detect": "تشخیص دوباره",
     "verify_sha": "بررسی SHA256 در پس‌زمینه",
+    "verify_sha_max": "رد بررسی SHA256 برای فایل‌های بزرگ‌تر از (مگابایت، ۰ = همه)",
+    "sha256": "SHA256",
+    "verify_not_requested": "—",
+    "verify_pending": "در انتظار",
+    "verify_verifying": "بررسی {pct:.0f}%",
+    "verify_verified": "صحیح",
+    "verify_failed": "ناموفق",
+    "verify_disabled": "خاموش",
+    "verify_unavailable": "هش موجود نیست",
+    "verify_skipped_large": "رد شده (فایل بزرگ)",
     "save_link_file": "کنار هر مدل یک فایل لینک منبع ذخیره شود (huggingface-link.txt)",
     "rebuild_link": "بازسازی فایل لینک",
     "notify": "پایان صف خبر بده",
@@ -362,6 +389,7 @@ _FA = {
     "log_clear": "پاک کردن لاگ",
     "log_save": "ذخیره لاگ...",
     "log_save_failed": "ذخیره لاگ ناموفق بود: {err}",
+    "fit_warning_moe": "نتیجه‌ی زرد MoE: برای انتقال لایه‌های expert به RAM پردازنده از llama.cpp با --n-cpu-moe N یا -ot استفاده کنید؛ این روش کندتر است و به RAM کافی نیاز دارد.",
 }
 
 
@@ -435,4 +463,6 @@ def fmt_eta(sec: float) -> str:
     return f"{h // 24}d {h % 24}h"
 
 
-set_language("fa")
+# Language initialization is performed by main.py / MainWindow after loading
+# the saved configuration.  Keeping this module side-effect free also makes
+# language changes deterministic in tests and embedders.

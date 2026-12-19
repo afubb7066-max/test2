@@ -482,6 +482,18 @@ def test_global_connection_limiter_blocks_second_slot():
     thread.join(timeout=2)
 
 
+def test_write_at_rejects_a_no_progress_write():
+    class NoWrite:
+        def seek(self, _pos):
+            pass
+
+        def write(self, _view):
+            return None
+
+    with pytest.raises(OSError, match="short write"):
+        FileJob._write_at(NoWrite(), 0, b"must not be acknowledged")
+
+
 def test_state_save_fsyncs_data_before_writing_json(tmp_path, monkeypatch):
     from hfd import engine as engine_module
     _eng, _task, job = bare_job(tmp_path, FakeSession([]), ConnectionLimiter(1))
@@ -621,27 +633,57 @@ def test_auto_connection_tuner_trial_revert_and_error():
     assert improving.sample(1320, now=12) == 16  # 20% gain: keep and grow
 
 
+def test_tuner_updates_shared_task_limiter_without_raising_global_cap():
+    global_sem = ConnectionLimiter(4)
+    task_sem = ConnectionLimiter(4)
+    changes = []
+
+    def changed(old, new, _speed):
+        changes.append((old, new))
+        task_sem.set_limit(new)
+
+    from hfd.engine import AutoConnectionTuner
+    tuner = AutoConnectionTuner(
+        initial=4, max_connections=8, global_limit=global_sem.limit,
+        window=1, cooldown=0, clock=lambda: 0, on_change=changed)
+    assert tuner.on_error("reset", now=1) == 3
+    assert task_sem.limit == 3
+    assert global_sem.limit == 4
+
+    # The task tuner follows a lower process-wide cap, but never raises that
+    # cap itself when the task target is reduced.
+    global_sem.set_limit(2)
+    tuner.set_global_limit(global_sem.limit)
+    assert tuner.connections == 2
+    assert task_sem.limit == 2
+    assert global_sem.limit == 2
+    assert changes == [(4, 3), (3, 2)]
+
+
 def test_connection_slot_stays_held_for_response_body(tmp_path):
     sem = ConnectionLimiter(1)
+    task_sem = ConnectionLimiter(2)
     observed = []
 
     class ObservingResponse(FakeResponse):
         def iter_content(self, _block_size):
-            observed.append(sem.active)
+            observed.append((sem.active, task_sem.active))
             yield DATA
 
     response = ObservingResponse(206, DATA, {
         "Content-Range": f"bytes 0-{len(DATA) - 1}/{len(DATA)}"})
     session = FakeSession([response])
     eng, _task, job = bare_job(tmp_path, session, sem)
+    job._file_sem = task_sem
     part = tmp_path / "out" / "part"
     with open(part, "wb") as fh:
         fh.truncate(len(DATA))
         job._fh = fh
         job._download_chunk(job.spec.chunks[0], fh, [], True)
         job._fh = None
-    assert observed == [1]
+    assert observed == [(1, 1)]
     assert sem.active == 0
+    assert task_sem.active == 0
     eng.shutdown()
 
 

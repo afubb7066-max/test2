@@ -19,7 +19,8 @@ import sys
 import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtGui import (QAction, QDesktopServices, QColor,
+                           QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QPushButton,
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
                                QWidget)
 
 from .. import config, i18n, linkparse, quant, fit, hardware, security
+from .. import gguf as gguf_mod
+from ..logutil import log_matches as _log_matches
 from ..engine import Engine
 from ..tasks import FileSpec, Task
 from . import theme
@@ -304,11 +307,16 @@ class MainWindow(QMainWindow):
         self.btn_start_all.setText(i18n.tr("start_all"))
         self.btn_pause_all.setText(i18n.tr("pause_all"))
         self.btn_clear_done.setText(i18n.tr("clear_completed"))
-        self.queue.headers()
+        with self.engine.lock:
+            queue_tasks = list(self.engine.tasks)
+        # Rebuild dynamic queue/file rows, not just the column headers, so
+        # states and SHA progress are retranslated after a language change.
+        self.queue.rebuild(queue_tasks)
         self.tree.retranslate()
         self.search.retranslate()
         theme.apply_text_direction(self, i18n.language())
         self.info_bar.setToolTip(i18n.tr("link_hint"))
+        self._render_info_bar()
         self.log.setPlaceholderText(i18n.tr("log_hint"))
         self.log_filter.setPlaceholderText(i18n.tr("log_filter"))
         self.btn_log_copy.setText(i18n.tr("log_copy"))
@@ -430,6 +438,11 @@ class MainWindow(QMainWindow):
             ram_reserve_gb=float(cfg.get("ram_reserve_gb", 2)),
             vram_reserve_gb=float(cfg.get("vram_reserve_gb", 0.5)))
         groups = quant.classify_files(files)["groups"]
+        # Read only GGUF header/metadata prefixes.  This is best-effort: a
+        # mirror or CDN without Range support must not make repo listing fail.
+        gguf_mod.attach_gguf_metadata(
+            groups, client, p["repo_id"], repo_type=p["repo_type"],
+            revision=p["revision"], proxy=cfg.get("proxy", ""))
         groups = fit.annotate_groups(groups, fi, model_name=p["name"])
         return {
             "repo_key": f'{p["repo_type"]}:{p["repo_id"]}@{p["revision"]}',
@@ -750,24 +763,55 @@ class MainWindow(QMainWindow):
             # The rotating file handler supplies its own timestamp and level;
             # do not duplicate the record's UI prefix in the file.
             logger.log(level, "%s", _log_message(record))
-        if self.log_filter.text().strip():
-            self._refresh_log_view()
-        else:
-            self.log.appendPlainText(self._format_log_record(record))
+        query = self.log_filter.text().strip()
+        if _log_matches(record, query):
+            formatted = self._format_log_record(record)
+            if self.log.toPlainText():
+                self.log.appendPlainText(formatted)
+            else:
+                self.log.setPlainText(formatted)
+            self._color_log_records(self._visible_log_records())
+
+    def _visible_log_records(self) -> list:
+        query = self.log_filter.text().strip()
+        return [record for record in self._log_records
+                if _log_matches(record, query)]
+
+    @staticmethod
+    def _log_level_color(level) -> str:
+        name = str(level or "info").lower()
+        if name in ("error", "critical", "fatal"):
+            return theme.COLOR_RED
+        if name in ("warning", "warn"):
+            return theme.COLOR_YELLOW
+        if name in ("debug", "trace"):
+            return theme.COLOR_MUTED
+        return "#e8eaed"
+
+    def _color_log_records(self, records: list) -> None:
+        """Color complete Qt text blocks without changing copyable plain text."""
+        if not records:
+            return
+        block = self.log.document().begin()
+        for record in records:
+            # A record may contain a multiline exception/message.  Each line
+            # belongs to that record and therefore gets the same severity.
+            line_count = self._format_log_record(record).count("\n") + 1
+            for _ in range(line_count):
+                if block.isValid():
+                    cursor = QTextCursor(block)
+                    cursor.select(QTextCursor.BlockUnderCursor)
+                    char_format = QTextCharFormat()
+                    char_format.setForeground(QColor(
+                        self._log_level_color(record.get("level", "info"))))
+                    cursor.setCharFormat(char_format)
+                block = block.next()
 
     def _refresh_log_view(self, _text: str = ""):
-        query = self.log_filter.text().strip().lower()
-        if not query:
-            self.log.setPlainText("\n".join(
-                self._format_log_record(record) for record in self._log_records))
-            return
-        lines = []
-        for record in self._log_records:
-            haystack = " ".join(str(record.get(key, "")) for key in
-                                ("message", "level", "path", "host", "reason")).lower()
-            if query in haystack:
-                lines.append(self._format_log_record(record))
-        self.log.setPlainText("\n".join(lines))
+        records = self._visible_log_records()
+        self.log.setPlainText("\n".join(
+            self._format_log_record(record) for record in records))
+        self._color_log_records(records)
 
     def _copy_log(self):
         QApplication.clipboard().setText(self.log.toPlainText())

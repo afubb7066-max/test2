@@ -102,7 +102,7 @@ class ConnectionLimiter:
 
 
 class AutoConnectionTuner:
-    """Adapt one file's connection target using interruptible speed windows.
+    """Adapt one task's total connection target using speed windows.
 
     The first window establishes a baseline and starts a trial.  A later
     window keeps the trial only when throughput improves by ``threshold``;
@@ -277,6 +277,24 @@ class RateLimiter:
         return self._wait(delay, stop_event)
 
 
+def auto_tuning_enabled(cfg: dict) -> bool:
+    """Automatic connection tuning is counterproductive with a hard cap."""
+    try:
+        limited = float(cfg.get("speed_limit_mbps", 0) or 0) > 0
+    except (TypeError, ValueError):
+        limited = False
+    return bool(cfg.get("auto_connections", False)) and not limited
+
+
+def task_connection_cap(cfg: dict) -> int:
+    """Return the task-wide ceiling, migrating the old per-file setting."""
+    try:
+        return max(1, int(cfg.get("max_connections_per_task",
+                                  cfg.get("max_connections_per_file", 32)) or 1))
+    except (TypeError, ValueError):
+        return 32
+
+
 def in_schedule_window(cfg: dict) -> bool:
     """True when downloading is allowed (schedule off -> always)."""
     if not cfg.get("schedule_enabled"):
@@ -331,6 +349,7 @@ class Engine:
 
         self._verify_q: "queue.Queue" = queue.Queue()
         self._verify_stop = threading.Event()
+        self._verify_last_emit: dict = {}
         self._verify_threads = []
         for _ in range(2):
             thread = threading.Thread(target=self._verify_worker, daemon=True)
@@ -484,8 +503,35 @@ class Engine:
                 for task in self.tasks:
                     if task.state == "Waiting":
                         task.target_run = True
+        self._recover_verification()
         self._emit_queue()
         self.save_queue()
+
+    def _recover_verification(self) -> None:
+        """Restart checksums interrupted by an application shutdown.
+
+        A partially hashed file cannot be resumed safely: the hash and byte
+        counter would no longer describe the same invocation.  Completed
+        destination files are therefore hashed again from offset zero.  Terminal
+        verification states (verified, failed, disabled, unavailable, and
+        skipped_large) are deliberately preserved.
+        """
+        for task in list(self.tasks):
+            for spec in task.files:
+                if spec.state != "completed" or \
+                        spec.verify_state not in ("pending", "verifying"):
+                    continue
+                spec.verify_state = "pending"
+                spec.verify_done = 0
+                spec.verify_error = ""
+                try:
+                    final_path = fsutil.safe_join(task.dest_dir, spec.path)
+                except Exception as exc:
+                    self._verify_failed(
+                        task, spec, f"SHA256 verification failed: {exc}",
+                        "", quarantine=False)
+                    continue
+                self.enqueue_verify(task, spec, final_path)
 
     # ----------------------------------------------------------- public API
     def add_task(self, task: Task) -> None:
@@ -793,10 +839,41 @@ class Engine:
                 self._emit_progress(changed)
 
     # --------------------------------------------------------- sha verification
-    def enqueue_verify(self, task: Task, spec: FileSpec, final_path: str) -> None:
-        if not (self.get_cfg() or {}).get("verify_sha256", True) or not spec.sha256:
+    def _verify_changed(self, task: Task, spec: FileSpec, force: bool = False) -> None:
+        """Send checksum progress through the same queued UI signal as downloads."""
+        key = (task.id, spec.path)
+        now = time.monotonic()
+        last = self._verify_last_emit.get(key, 0.0)
+        if not force and now - last < 0.20 and spec.verify_done < spec.size:
             return
+        self._verify_last_emit[key] = now
+        self._emit_progress([task])
+
+    def enqueue_verify(self, task: Task, spec: FileSpec, final_path: str) -> None:
+        cfg = self.get_cfg() or {}
+        spec.verify_error = ""
+        spec.verify_done = 0
+        if not spec.sha256:
+            spec.verify_state = "unavailable"
+            self._verify_changed(task, spec, force=True)
+            return
+        if not cfg.get("verify_sha256", True):
+            spec.verify_state = "disabled"
+            self._verify_changed(task, spec, force=True)
+            return
+        # A positive threshold makes large-file verification optional: raise
+        # the threshold to include them, or use zero to verify every file.
+        max_mb = float(cfg.get("verify_sha256_max_mb",
+                               cfg.get("verify_sha256_max_size_mb", 0)) or 0)
+        if max_mb > 0 and spec.size > max_mb * MB:
+            spec.verify_state = "skipped_large"
+            self._log("SHA256 skipped for large file %s (> %d MB)"
+                      % (spec.path, int(max_mb)))
+            self._verify_changed(task, spec, force=True)
+            return
+        spec.verify_state = "pending"
         self._verify_q.put((task, spec, final_path))
+        self._verify_changed(task, spec, force=True)
 
     @staticmethod
     def _quarantine(path: str) -> str:
@@ -816,16 +893,19 @@ class Engine:
                 pass
         spec.state = "failed"
         spec.error = message
+        spec.verify_state = "failed"
+        spec.verify_error = message
         with self.lock:
             if task in self.tasks:
                 task.state = "Failed"
                 task.error = message[:300]
                 task.target_run = False
-        self._log("FAILED %s: %s" % (spec.path, message))
+        self._log("FAILED %s: %s" % (spec.path, message), level="error")
         if quarantine:
-            self._log("Corrupt file moved to %s" % path)
+            self._log("Corrupt file moved to %s" % path, level="warning")
         self.save_queue()
         self._emit_queue()
+        self._verify_changed(task, spec, force=True)
 
     def _verify_worker(self) -> None:
         import hashlib
@@ -839,8 +919,13 @@ class Engine:
                     present = task in self.tasks
                 if self._closing or not present:
                     continue
+                spec.verify_state = "verifying"
+                spec.verify_done = 0
+                spec.verify_error = ""
+                self._verify_changed(task, spec, force=True)
                 try:
                     h = hashlib.sha256()
+                    done = 0
                     with fsutil.fopen(path, "rb") as f:
                         while True:
                             if self._verify_stop.is_set():
@@ -849,19 +934,29 @@ class Engine:
                             if not block:
                                 break
                             h.update(block)
-                    if h.hexdigest() != spec.sha256:
+                            done += len(block)
+                            spec.verify_done = done
+                            self._verify_changed(task, spec)
+                    if h.hexdigest().lower() != spec.sha256.lower():
                         self._verify_failed(task, spec, "sha256 checksum mismatch",
                                             path, quarantine=True)
                     else:
+                        spec.verify_state = "verified"
+                        spec.verify_done = done
+                        spec.verify_error = ""
                         self._log("Verified OK: %s" % os.path.basename(spec.path))
-                except FileError:
+                        self.save_queue()
+                        self._verify_changed(task, spec, force=True)
+                except FileError as e:
                     if not self._closing:
-                        raise
+                        self._verify_failed(task, spec, f"SHA256 verification failed: {e}",
+                                            path, quarantine=False)
                 except Exception as e:
                     if not self._closing:
                         self._verify_failed(task, spec, f"SHA256 verification failed: {e}",
                                             path, quarantine=False)
             finally:
+                self._verify_last_emit.pop((task.id, spec.path), None)
                 self._verify_q.task_done()
 
 
@@ -879,12 +974,25 @@ class TaskRunner(threading.Thread):
         with self.engine.lock:
             return self.task in self.engine.tasks and not self.engine._closing
 
+    def _tune_task(self, tuner: AutoConnectionTuner,
+                   stop: threading.Event) -> None:
+        """Sample aggregate bytes for this task, never an individual file."""
+        while not stop.wait(0.20):
+            if self.engine._closing or self.task.stop.is_set():
+                return
+            tuner.set_global_limit(self.engine.connection_limiter.limit)
+            tuner.sample(self.task.done_bytes)
+
     def run(self) -> None:
         eng, task = self.engine, self.task
         cfg: dict = {}
         failed: list = []
         paused = False
         sessions = ()
+        task_sem = None
+        tuner = None
+        tuning_stop = None
+        tuning_thread = None
         try:
             if not self._alive():
                 return
@@ -924,6 +1032,37 @@ class TaskRunner(threading.Thread):
             sessions = (auth, plain)
             sem = eng.connection_limiter
             parallel_files = max(1, int(cfg.get("parallel_files", 3)))
+
+            # One limiter and one tuner per TaskRunner, shared by all files in
+            # that task.  The tuner samples task.done_bytes, so it optimizes
+            # total task throughput instead of competing per-file tuners.
+            if auto_tuning_enabled(cfg):
+                global_cap = max(1, int(cfg.get("max_connections", 32) or 1))
+                max_task = min(task_connection_cap(cfg), global_cap)
+                initial = max(1, min(8, max_task))
+                task_sem = ConnectionLimiter(initial)
+
+                def auto_changed(old, new, speed):
+                    task_sem.set_limit(new)
+                    eng._log(
+                        "auto-tune %s: total connections %d -> %d (%.1f MB/s)"
+                        % (task.repo_id, old, new, speed / MB),
+                        level="info")
+
+                tuner = AutoConnectionTuner(
+                    initial=initial, max_connections=max_task,
+                    global_limit=global_cap,
+                    window=float(cfg.get("auto_connections_window", 6.0)),
+                    threshold=float(cfg.get("auto_connections_threshold", 0.10)),
+                    cooldown=float(cfg.get("auto_connections_cooldown", 40.0)),
+                    on_change=auto_changed, initial_bytes=task.done_bytes)
+                tuning_stop = threading.Event()
+                tuning_thread = threading.Thread(
+                    target=self._tune_task,
+                    args=(tuner, tuning_stop), daemon=True,
+                    name="tuner-" + task.id)
+                tuning_thread.start()
+
             with ThreadPoolExecutor(max_workers=parallel_files) as pool:
                 futures = {}
                 for spec in pending:
@@ -932,7 +1071,8 @@ class TaskRunner(threading.Thread):
                         break
                     if not self._alive():
                         return
-                    job = FileJob(eng, task, spec, auth, plain, sem)
+                    job = FileJob(eng, task, spec, auth, plain, sem,
+                                  task_sem=task_sem, tuner=tuner)
                     futures[pool.submit(job.run)] = spec
                 for fut in as_completed(futures):
                     spec = futures[fut]
@@ -951,6 +1091,10 @@ class TaskRunner(threading.Thread):
             failed.append(f"{type(e).__name__}: {e}")
             eng._log("Runner error for %s: %s" % (task.repo_id, e))
         finally:
+            if tuning_stop is not None:
+                tuning_stop.set()
+            if tuning_thread is not None:
+                tuning_thread.join(timeout=2)
             # Each runner owns these sessions.  Closing them here releases
             # keep-alive sockets after the executor has waited for every job;
             # Pause can also close them early through cancel_task_io().
@@ -985,7 +1129,8 @@ class TaskRunner(threading.Thread):
                         task.state = "Failed"
                         task.error = (failed[0] if failed else task.files[0].error)[:300]
                         task.target_run = False
-                        eng._log("FAILED %s: %s" % (task.repo_id, task.error))
+                        eng._log("FAILED %s: %s" % (task.repo_id, task.error),
+                                 level="error")
                     elif not task.files or all(f.state == "completed" for f in task.files):
                         task.state = "Completed"
                         eng._log("Completed %s (%d files)"
@@ -1012,16 +1157,18 @@ class TaskRunner(threading.Thread):
 class FileJob:
     def __init__(self, engine: Engine, task: Task, spec: FileSpec,
                  auth: requests.Session, plain: requests.Session,
-                 sem: ConnectionLimiter):
+                 sem: ConnectionLimiter, task_sem: ConnectionLimiter | None = None,
+                 tuner: AutoConnectionTuner | None = None):
         self.engine = engine
         self.task = task
         self.spec = spec
         self.auth = auth
         self.plain = plain
         self.sem = sem
+        self._task_sem = task_sem
+        self._shared_tuner = tuner
         self.stop = task.stop
         self._lock = threading.Lock()
-        self._wlock = threading.Lock()
         self._state_lock = threading.Lock()
         self._resolve_lock = threading.Lock()
         self._last_state_save = 0.0
@@ -1029,7 +1176,8 @@ class FileJob:
         self._etag = ""
         self._cdn_same_host = True
         self._chunk_size = 0
-        self._fh = None
+        self._part = ""
+        self._fh = None             # dedicated fsync handle, never a worker handle
         self._responses: set = set()
         self._responses_lock = threading.Lock()
         self._sessions = (auth, plain)
@@ -1321,6 +1469,9 @@ class FileJob:
             return "completed"
 
         spec.state = "downloading"
+        spec.verify_state = "not_requested"
+        spec.verify_done = 0
+        spec.verify_error = ""
         try:
             return self._download(part, state_path, final)
         except FileError as e:
@@ -1329,19 +1480,19 @@ class FileJob:
                 return "paused"
             spec.state = "failed"
             spec.error = str(e)
-            eng._log("FAILED %s: %s" % (spec.path, e))
+            eng._log("FAILED %s: %s" % (spec.path, e), level="error")
             return "failed"
         except OSError as e:
             spec.state = "failed"
             spec.error = ("Disk full — free space on the destination drive"
                           if getattr(e, "errno", None) == 28 or
                           getattr(e, "winerror", None) == 112 else str(e))
-            eng._log("FAILED %s: %s" % (spec.path, spec.error))
+            eng._log("FAILED %s: %s" % (spec.path, spec.error), level="error")
             return "failed"
         except Exception as e:
             spec.state = "failed"
             spec.error = f"{type(e).__name__}: {e}"
-            eng._log("FAILED %s: %s" % (spec.path, spec.error))
+            eng._log("FAILED %s: %s" % (spec.path, spec.error), level="error")
             return "failed"
 
     @staticmethod
@@ -1372,6 +1523,7 @@ class FileJob:
     def _download(self, part: str, state_path: str, final: str,
                   _force_no_range: bool = False) -> str:
         eng, task, spec = self.engine, self.task, self.spec
+        self._part = part
         cfg = eng.get_cfg() or {}
         configured_chunk = max(1, int(cfg.get("chunk_size_mb", 32))) * MB
         configured_chunk = max(configured_chunk, 256 * 1024)
@@ -1447,54 +1599,44 @@ class FileJob:
         self._fh = fsutil.fopen(part, "r+b")
         errors: list = []
         idx = {"i": 0}
-        auto = bool(cfg.get("auto_connections", False)) and range_ok
-        max_per_file = max(1, int(cfg.get("max_connections_per_file", 32) or 1))
+        # TaskRunner owns the shared task limiter/tuner.  A directly-created
+        # FileJob remains in fixed-connection mode; this also makes the
+        # speed-limit disable rule explicit and easy to test.
+        auto = bool(range_ok and self._shared_tuner is not None and
+                    self._task_sem is not None and auto_tuning_enabled(cfg))
         global_cap = max(1, int(cfg.get("max_connections", 32) or 1))
         if auto:
-            initial = max(1, min(8, max_per_file, global_cap, len(chunks)))
-            max_workers = max(1, min(max_per_file, global_cap, len(chunks)))
-            self._file_sem = ConnectionLimiter(initial)
-
-            def auto_changed(old, new, speed):
-                if self._file_sem is not None:
-                    self._file_sem.set_limit(new)
-                eng._log(
-                    "auto-tune %s: connections %d -> %d (%.1f MB/s)"
-                    % (spec.path, old, new, speed / MB),
-                    level="info", path=spec.path, host=self._host(self._cdn_url))
-
-            self._tuner = AutoConnectionTuner(
-                initial=initial, max_connections=max_per_file,
-                global_limit=global_cap,
-                window=float(cfg.get("auto_connections_window", 6.0)),
-                threshold=float(cfg.get("auto_connections_threshold", 0.10)),
-                cooldown=float(cfg.get("auto_connections_cooldown", 40.0)),
-                on_change=auto_changed, initial_bytes=spec.done_bytes)
-            workers = max_workers
+            self._file_sem = self._task_sem
+            self._tuner = self._shared_tuner
+            workers = max(1, min(task_connection_cap(cfg), global_cap,
+                                 len(chunks)))
         else:
+            self._file_sem = None
+            self._tuner = None
             workers = 1 if not range_ok else max(
                 1, min(int(cfg.get("chunks_per_file", 4)), len(chunks)))
         threads = []
+        worker_fhs = []
         try:
+            # Each chunk thread gets its own unbuffered handle.  Independent
+            # file pointers make seek+write safe without a process-wide disk
+            # write lock; the separate self._fh remains for fsync/state saves.
             for _ in range(workers):
+                worker_fhs.append(fsutil.fopen(part, "r+b", buffering=0))
+            for worker_fh in worker_fhs:
                 thread = threading.Thread(
                     target=self._chunk_worker,
-                    args=(chunks, idx, self._fh, errors, range_ok), daemon=True)
+                    args=(chunks, idx, worker_fh, errors, range_ok), daemon=True)
                 threads.append(thread)
                 thread.start()
-            if self._tuner is not None:
-                while any(thread.is_alive() for thread in threads):
-                    time.sleep(0.2)
-                    with self._lock:
-                        done = spec.done_bytes
-                    self._tuner.set_global_limit(self.sem.limit)
-                    self._tuner.sample(done)
-                for thread in threads:
-                    thread.join()
-            else:
-                for thread in threads:
-                    thread.join()
+            for thread in threads:
+                thread.join()
         finally:
+            for worker_fh in worker_fhs:
+                try:
+                    worker_fh.close()
+                except Exception:
+                    pass
             sync_ok = True
             try:
                 fsutil.fsync_file(self._fh)
@@ -1624,6 +1766,24 @@ class FileJob:
             return READ_BLOCK
         return max(256, min(READ_BLOCK, int(bps / 4)))
 
+    @staticmethod
+    def _write_at(fh, pos: int, block: bytes) -> None:
+        """Write a complete block at an offset on this worker's own handle."""
+        fh.seek(pos)
+        view = memoryview(block)
+        while view:
+            written = fh.write(view)
+            # ``None`` is used by some file-like/non-blocking writers to mean
+            # that no bytes were written.  It is not a successful partial
+            # write: the caller advances its offset by the whole block after
+            # this helper returns, so silently returning would mark unwritten
+            # bytes as downloaded.
+            if not written:
+                raise OSError("short write while downloading chunk")
+            if written > len(view):
+                raise OSError("invalid write length while downloading chunk")
+            view = view[written:]
+
     def _chunk_worker(self, chunks, idx, fh, errors, range_ok) -> None:
         try:
             while True:
@@ -1736,9 +1896,9 @@ class FileJob:
                         if self.stop.is_set() or errors or (
                                 self._range_ignored is not None and self._range_ignored.is_set()):
                             return
-                        with self._wlock:
-                            fh.seek(pos)
-                            fh.write(block)
+                        # Production workers each own ``fh``; no seek/write
+                        # lock is needed (and fsync never waits on this path).
+                        self._write_at(fh, pos, block)
                         pos += n
                         with self._lock:
                             c[2] = pos - start

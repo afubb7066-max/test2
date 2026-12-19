@@ -26,11 +26,13 @@ STATES = ("Waiting", "Running", "Pausing", "Paused", "Conflict",
 
 class FileSpec:
     __slots__ = ("path", "size", "sha256", "state", "done_bytes", "error",
-                 "decided", "chunks")
+                 "decided", "chunks", "verify_state", "verify_done",
+                 "verify_error")
 
     def __init__(self, path: str, size: int, sha256: str = "",
                  state: str = "pending", done_bytes: int = 0, error: str = "",
-                 decided: str = "", chunks=None):
+                 decided: str = "", chunks=None, verify_state: str = "not_requested",
+                 verify_done: int = 0, verify_error: str = ""):
         self.path = path
         self.size = int(size)
         self.sha256 = sha256 or ""
@@ -39,11 +41,19 @@ class FileSpec:
         self.error = error
         self.decided = decided        # conflict decision: ""|overwrite|rename_old|skip
         self.chunks = chunks or []    # [[start, end, done_bytes], ...]
+        # Download and checksum progress are independent: a complete file can
+        # still be waiting for or actively undergoing SHA256 verification.
+        self.verify_state = verify_state
+        self.verify_done = int(verify_done)
+        self.verify_error = verify_error or ""
 
     def to_dict(self) -> dict:
         return {"path": self.path, "size": self.size, "sha256": self.sha256,
                 "state": self.state, "done": self.done_bytes,
-                "error": self.error, "decided": self.decided}
+                "error": self.error, "decided": self.decided,
+                "verify_state": self.verify_state,
+                "verify_done": self.verify_done,
+                "verify_error": self.verify_error}
 
     @staticmethod
     def from_dict(d: dict) -> "FileSpec":
@@ -52,13 +62,24 @@ class FileSpec:
                         state=d.get("state", "pending"),
                         done_bytes=int(d.get("done") or 0),
                         error=d.get("error", "") or "",
-                        decided=d.get("decided", "") or "")
+                        decided=d.get("decided", "") or "",
+                        verify_state=d.get("verify_state", "not_requested") or "not_requested",
+                        verify_done=int(d.get("verify_done") or 0),
+                        verify_error=d.get("verify_error", "") or "")
 
     @property
     def progress(self) -> float:
         if self.size <= 0:
             return 100.0 if self.state == "completed" else 0.0
         return min(100.0, self.done_bytes / self.size * 100.0)
+
+    @property
+    def verify_progress(self) -> float:
+        if self.verify_state == "verified":
+            return 100.0
+        if self.size <= 0:
+            return 0.0
+        return min(100.0, max(0.0, self.verify_done / self.size * 100.0))
 
 
 class Task:
@@ -204,6 +225,13 @@ class Task:
             "nfiles": len(self.files),
             "files": [[f.path, f.size, f.done_bytes, f.state, round(f.progress, 1)]
                       for f in self.files],
+            # Preserve the legacy files array for external callers and add
+            # structured checksum state for live queue-row updates.
+            "file_verify": [{
+                "path": f.path, "size": f.size, "state": f.verify_state,
+                "done": f.verify_done, "progress": round(f.verify_progress, 1),
+                "error": f.verify_error,
+            } for f in self.files],
         }
 
 
@@ -240,5 +268,13 @@ def load_queue(path: str, auto_start: bool) -> list:
                 if f.state != "completed":
                     f.state = "completed"
                     f.done_bytes = f.size
+        # A hash cannot be resumed from its previous byte offset after a
+        # process restart.  Keep the saved state honest until Engine.load_queue
+        # requeues it against the complete destination file.
+        for f in t.files:
+            if f.state == "completed" and f.verify_state in ("pending", "verifying"):
+                f.verify_state = "pending"
+                f.verify_done = 0
+                f.verify_error = ""
         out.append(t)
     return out

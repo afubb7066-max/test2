@@ -129,8 +129,9 @@ class SettingsDialog(QDialog):
         nf.addRow(i18n.tr("max_connections"), self.max_conn)
         self.max_conn_file = QSpinBox()
         self.max_conn_file.setRange(1, 64)
-        self.max_conn_file.setValue(int(self.cfg.get("max_connections_per_file", 32)))
-        nf.addRow(i18n.tr("max_connections_per_file"), self.max_conn_file)
+        self.max_conn_file.setValue(int(self.cfg.get(
+            "max_connections_per_task", self.cfg.get("max_connections_per_file", 32))))
+        nf.addRow(i18n.tr("max_connections_per_task"), self.max_conn_file)
         self.auto_conn = QCheckBox(i18n.tr("auto_connections"))
         self.auto_conn.setChecked(bool(self.cfg.get("auto_connections", True)))
         nf.addRow("", self.auto_conn)
@@ -198,6 +199,11 @@ class SettingsDialog(QDialog):
         self.verify = QCheckBox(i18n.tr("verify_sha"))
         self.verify.setChecked(bool(self.cfg.get("verify_sha256", True)))
         bf.addRow("", self.verify)
+        self.verify_max = QSpinBox()
+        self.verify_max.setRange(0, 102400)
+        self.verify_max.setValue(int(self.cfg.get("verify_sha256_max_mb", 0) or 0))
+        self.verify_max.setEnabled(self.verify.isChecked())
+        bf.addRow(i18n.tr("verify_sha_max"), self.verify_max)
         self.link_file = QCheckBox(i18n.tr("save_link_file"))
         self.link_file.setChecked(bool(self.cfg.get("save_link_file", True)))
         bf.addRow("", self.link_file)
@@ -251,7 +257,9 @@ class SettingsDialog(QDialog):
         self.btn_conn.clicked.connect(self._test_connection)
         self.btn_detect.clicked.connect(self._detect_hw)
         self.auto_conn.toggled.connect(self._auto_conn_toggled)
-        self._auto_conn_toggled(self.auto_conn.isChecked())
+        self.speed_limit.valueChanged.connect(self._sync_auto_connection_state)
+        self.verify.toggled.connect(self.verify_max.setEnabled)
+        self._sync_auto_connection_state()
         self.sig_token_result.connect(self.token_desc.setText)
         self.sig_conn_result.connect(self.conn_result.setText)
         self.sig_hw_result.connect(self.detect_result.setText)
@@ -265,6 +273,15 @@ class SettingsDialog(QDialog):
     def _auto_conn_toggled(self, checked: bool):
         self.chunks_file.setEnabled(not checked)
         self.max_conn_file.setEnabled(checked)
+
+    def _sync_auto_connection_state(self, *_args):
+        limited = self.speed_limit.value() > 0
+        self.auto_conn.setEnabled(not limited)
+        self.auto_conn.setToolTip(
+            i18n.tr("auto_connections_limited") if limited else "")
+        # Keep the user's checkbox value intact, but show fixed-connection
+        # controls while the engine is required to bypass the tuner.
+        self._auto_conn_toggled(self.auto_conn.isChecked() and not limited)
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, i18n.tr("output_dir"),
@@ -374,6 +391,9 @@ class SettingsDialog(QDialog):
         cfg["hf_endpoint"] = self.endpoint.text().strip() or "https://huggingface.co"
         cfg["proxy"] = self.proxy.text().strip()
         cfg["max_connections"] = self.max_conn.value()
+        cfg["max_connections_per_task"] = self.max_conn_file.value()
+        # Keep the old key in saved configs for older builds; the engine and
+        # dialog prefer the task-wide key.
         cfg["max_connections_per_file"] = self.max_conn_file.value()
         cfg["auto_connections"] = self.auto_conn.isChecked()
         cfg["parallel_files"] = self.par_files.value()
@@ -387,6 +407,7 @@ class SettingsDialog(QDialog):
         cfg["ram_reserve_gb"] = self.ram_res.value()
         cfg["vram_reserve_gb"] = self.vram_res.value()
         cfg["verify_sha256"] = self.verify.isChecked()
+        cfg["verify_sha256_max_mb"] = self.verify_max.value()
         cfg["save_link_file"] = self.link_file.isChecked()
         cfg["auto_select_mmproj"] = self.auto_mmproj.isChecked()
         cfg["mmproj_preference"] = self.mmproj_pref.currentText()
