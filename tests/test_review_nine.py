@@ -180,6 +180,76 @@ def test_gguf_standard_aliases_and_moe_fit_guidance():
     assert annotated["kv_estimate_source"] == "gguf"
 
 
+def test_attach_gguf_metadata_shares_quant_variant_read():
+    payload = _gguf_prefix({
+        "n_layer": (4, 3),
+        "n_head_kv": (4, 2),
+        "head_dim": (4, 64),
+    }) + b"tensor-data"
+    calls = []
+
+    class Client:
+        def read_range(self, _repo_id, filename, **kwargs):
+            calls.append((filename, kwargs["start"], kwargs["end"]))
+            return payload[kwargs["start"]:kwargs["end"] + 1]
+
+    groups = [
+        {"kind": "quant", "base_label": "Q4_K_M", "scope": "",
+         "files": [{"path": "model-Q4_K_M.gguf", "size": len(payload)}]},
+        {"kind": "quant", "base_label": "Q5_K_M", "scope": "",
+         "files": [{"path": "model-Q5_K_M.gguf", "size": len(payload) + 100}]},
+    ]
+    gguf.attach_gguf_metadata(groups, Client(), "o/r")
+
+    # Both are quant variants of model.gguf: one bounded read, using the
+    # smaller representative, is enough for both KV estimates.
+    assert len(calls) == 1
+    assert calls[0][0] == "model-Q4_K_M.gguf"
+    assert all(g["kv_estimate_source"] == "gguf" for g in groups)
+    assert all(g["kv_bytes_per_token"] > 0 for g in groups)
+    assert groups[0]["gguf_metadata"] == groups[1]["gguf_metadata"]
+
+
+def test_attach_gguf_metadata_reads_distinct_families_in_parallel():
+    payload = _gguf_prefix({
+        "n_layer": (4, 3),
+        "n_head_kv": (4, 2),
+        "head_dim": (4, 64),
+    }) + b"tensor-data"
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    calls = []
+    active = 0
+    max_active = 0
+
+    class Client:
+        def read_range(self, _repo_id, filename, **kwargs):
+            nonlocal active, max_active
+            with lock:
+                calls.append(filename)
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                # A sequential implementation cannot pass this barrier.
+                barrier.wait(timeout=5)
+                return payload[kwargs["start"]:kwargs["end"] + 1]
+            finally:
+                with lock:
+                    active -= 1
+
+    groups = [
+        {"kind": "quant", "base_label": "Q4_K_M", "scope": "",
+         "files": [{"path": "alpha-Q4_K_M.gguf", "size": len(payload)}]},
+        {"kind": "quant", "base_label": "Q5_K_M", "scope": "",
+         "files": [{"path": "beta-Q5_K_M.gguf", "size": len(payload)}]},
+    ]
+    gguf.attach_gguf_metadata(groups, Client(), "o/r")
+
+    assert len(calls) == 2
+    assert max_active == 2
+    assert all(g["kv_estimate_source"] == "gguf" for g in groups)
+
+
 def test_i18n_import_does_not_force_persian_and_retranslation_works():
     # The entry point, rather than module import, chooses the saved language.
     assert i18n.language() in i18n.LANGS
