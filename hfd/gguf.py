@@ -13,8 +13,14 @@ The three values used for the KV estimate are ``n_layer``, ``n_head_kv`` and
 
 from __future__ import annotations
 
+import copy
+import os
+import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
+
+from . import quant as quant_mod
 
 GB = 1024 ** 3
 DEFAULT_RANGE_BYTES = 64 * 1024
@@ -252,48 +258,118 @@ def read_gguf_metadata(read_range: Callable[[int, int], bytes],
             requested = next_size
 
 
+def _metadata_model_key(group: dict, spec: dict) -> tuple:
+    """Return a conservative identity for a GGUF model family.
+
+    Quant labels and shard suffixes are packaging differences, not different
+    models.  Removing them lets quant variants share one header read, while
+    the repository scope keeps v1/v2 and other distinct scopes separate.  A
+    caller can provide an explicit ``model_key``/``model_id`` when a repository
+    uses a different naming convention.
+    """
+    scope = str(group.get("scope", "") or "").replace("\\", "/")
+    explicit = group.get("model_key") or group.get("model_id")
+    if explicit:
+        return scope, "id:" + str(explicit).casefold()
+    path = str(spec.get("path", "")).replace("\\", "/")
+    name = os.path.basename(path)
+    stem = quant_mod.strip_shard(name)
+    # Remove only the group's actual quant label, not arbitrary quant-looking
+    # text in a model name.  This keeps the family heuristic conservative.
+    label = str(group.get("base_label", group.get("label", "")))
+    quant_label = quant_mod.detect_quant(label) or quant_mod.detect_quant(stem)
+    if quant_label:
+        stem = re.sub(re.escape(quant_label), "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"[-_.]+", "-", stem).strip("- ")
+    if not stem:
+        # A file named only after its quant label has no safe family hint;
+        # keep such files separate instead of guessing that they are alike.
+        stem = quant_mod.strip_shard(name)
+    return scope, stem.casefold()
+
+
 def attach_gguf_metadata(groups: list, client, repo_id: str,
                          repo_type: str = "model", revision: str = "main",
                          proxy: str = "") -> list:
     """Attach best-effort KV/MoE metadata to model GGUF groups.
 
-    Metadata failure is non-fatal: repository listing and downloading still
-    work, and the fit module can use its legacy fallback with an explicit
-    source marker.  Only base-model/other GGUF groups are sampled; mmproj,
-    LoRA and auxiliary draft/calibration files do not get a model KV cache.
+    Quant variants in the same scope and with the same model-family filename
+    share one bounded metadata read.  Distinct model families are read
+    concurrently (up to four workers), rather than serially.  Metadata failure
+    is non-fatal: repository listing and downloading still work, and the fit
+    module can use its legacy fallback with an explicit source marker.  Only
+    base-model/other GGUF groups are sampled; mmproj, LoRA and auxiliary
+    draft/calibration files do not get a model KV cache.
     """
+    jobs: dict = {}
     for group in groups:
         kind = group.get("kind", "other")
         label = str(group.get("base_label", group.get("label", "")))
         if kind not in ("quant", "other") or label.lower().startswith("lora"):
             continue
-        candidates = [f for f in group.get("files", [])
-                      if str(f.get("path", "")).lower().endswith(".gguf")]
+        candidates = []
+        for spec in group.get("files", []) or []:
+            path = str(spec.get("path", ""))
+            if not path.lower().endswith(".gguf"):
+                continue
+            try:
+                size = int(spec.get("size", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if size > 0:
+                candidates.append((size, path, spec))
         if not candidates:
             continue
-        # Every shard of a GGUF model carries the same header/metadata.  Use
-        # the lexically first shard and never fetch tensor payload bytes.
-        spec = sorted(candidates, key=lambda f: f.get("path", ""))[0]
-        path = spec.get("path", "")
-        size = int(spec.get("size", 0) or 0)
-        if size <= 0:
-            continue
+        # Preserve the lexical-first shard choice within a group.  Between
+        # groups, the smallest representative is used for the bounded read.
+        first = min(candidates, key=lambda item: (item[1], item[0]))
+        key = _metadata_model_key(group, first[2])
+        jobs.setdefault(key, []).append((group, first))
 
-        def read_range(start: int, end: int, _path=path):
-            return client.read_range(
-                repo_id, _path, repo_type=repo_type, revision=revision,
-                start=start, end=end, proxy=proxy)
+    if not jobs:
+        return groups
 
+    def read_job(item):
+        key, entries = item
         try:
+            # Every shard of a GGUF model carries the same header/metadata.
+            # Select one representative and never fetch tensor payload bytes.
+            _group, (size, path, _spec) = min(
+                entries, key=lambda entry: (entry[1][0], entry[1][1]))
+
+            def read_range(start: int, end: int, _path=path):
+                return client.read_range(
+                    repo_id, _path, repo_type=repo_type, revision=revision,
+                    start=start, end=end, proxy=proxy)
+
             info = read_gguf_metadata(read_range, file_size=size)
             per_token = kv_bytes_per_token(info)
             if per_token <= 0:
                 raise GGUFError("GGUF metadata lacks KV dimensions")
+            return key, info, per_token, ""
         except Exception as exc:
-            group["gguf_metadata_error"] = str(exc)[:300]
-            continue
-        group["gguf_metadata"] = info
-        group["kv_bytes_per_token"] = per_token
-        group["kv_estimate_source"] = "gguf"
-        group["moe"] = bool(info.get("moe"))
+            # Isolate failures so one unavailable model does not prevent other
+            # model families from getting useful metadata.
+            return key, None, 0, str(exc)[:300]
+
+    items = list(jobs.items())
+    if len(items) == 1:
+        results = [read_job(items[0])]
+    else:
+        with ThreadPoolExecutor(
+                max_workers=min(4, len(items))) as pool:
+            results = list(pool.map(read_job, items))
+
+    # Apply results on the calling thread; workers only perform network/IO and
+    # parsing, so group dictionaries are never mutated concurrently.
+    for key, info, per_token, error in results:
+        for group, _chosen in jobs[key]:
+            if error:
+                group["gguf_metadata_error"] = error
+                continue
+            group.pop("gguf_metadata_error", None)
+            group["gguf_metadata"] = copy.deepcopy(info)
+            group["kv_bytes_per_token"] = per_token
+            group["kv_estimate_source"] = "gguf"
+            group["moe"] = bool(info.get("moe"))
     return groups

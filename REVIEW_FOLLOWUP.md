@@ -25,8 +25,11 @@ Windows GUI session has been tested.
    `head_dim` and the standard GGUF aliases (`llm.block_count`,
    `attention.head_count_kv`, `attention.key_length`, etc.). K+V cache size
    is calculated from layers, KV heads, dimensions and dtype; it no longer
-   depends on active MoE expert count. A parameter-based compatibility
-   fallback is used only when metadata cannot be obtained.
+   depends on active MoE expert count. Quant variants in the same model
+   family/scope share one bounded read; distinct model families are read
+   concurrently (up to four workers), with per-family failure isolation. A
+   parameter-based compatibility fallback is used only when metadata cannot be
+   obtained.
 5. **MoE yellow results:** the fit row explains that llama.cpp
    `--n-cpu-moe N` or `-ot` can place expert layers in CPU RAM, with the
    speed and RAM caveats. MoE detection also uses GGUF expert metadata.
@@ -67,9 +70,10 @@ download speed.
 
 ## Verification status
 
-The offline suite covers the new parser, Range credential handling, SHA state
-and restart recovery, large-file skipping, tuner/limiter interaction, no-progress
-writes, MoE fit guidance, font files and log filtering. GUI behavior and real
+The offline suite covers the new parser, shared/parallel GGUF metadata reads,
+Range credential handling, SHA state and restart recovery, large-file skipping,
+tuner/limiter interaction, no-progress writes, MoE fit guidance, font files and
+log filtering. GUI behavior and real
 Hugging Face network behavior remain unverified in this environment; the Qt
 smoke tests (including verification-only row updates) are skipped here because
 `libGL.so.1` is unavailable.
