@@ -1282,6 +1282,27 @@ class FileJob:
         return (urlsplit(old_url).netloc.lower() ==
                 urlsplit(new_url).netloc.lower())
 
+    def _note_connection_error(self, kind: str, reason: str = "") -> None:
+        """Report reset/429 to the task tuner, including early HTTP phases.
+
+        Resolve and probe run before ``_tuner`` is assigned to a chunk worker,
+        but TaskRunner has already created the shared tuner.  Use it there too
+        so an early reset can reduce the task's connection target before the
+        first chunk request.
+        """
+        if kind == "reset" and not _is_reset_reason(reason):
+            return
+        tuner = self._tuner or self._shared_tuner
+        if tuner is None:
+            return
+        try:
+            tuner.on_error(kind)
+        except Exception as exc:
+            # A tuner callback must not turn a retryable network error into a
+            # fatal download error.
+            self._log("Could not update connection tuner: %s" % exc,
+                      level="warning", path=self.spec.path)
+
     def _resolve(self) -> tuple:
         """Return ``(final_url, etag, same_host)`` without following redirects."""
         url = self._resolve_url()
@@ -1312,6 +1333,7 @@ class FileJob:
                 elif status == 200:
                     action = ("resolved", (url, response.headers.get("ETag", ""), True))
                 elif status == 429:
+                    self._note_connection_error("429")
                     action = ("wait", response)
                 elif status in (401, 403):
                     raise FileError("HTTP %d — private/gated repo or bad token" % status)
@@ -1324,6 +1346,7 @@ class FileJob:
             except Exception as e:
                 if self.stop.is_set():
                     raise FileError("stopped") from e
+                self._note_connection_error("reset", str(e))
                 action = ("retry", str(e))
             finally:
                 if response is not None:
@@ -1722,6 +1745,7 @@ class FileJob:
                 if status == 200:
                     return int(response.headers.get("Content-Length") or 0), False
                 if status == 429:
+                    self._note_connection_error("429")
                     action = ("wait", response)
                 elif status in (401, 403):
                     action = ("resolve", None)
@@ -1734,6 +1758,7 @@ class FileJob:
             except Exception as e:
                 if self.stop.is_set():
                     raise FileError("stopped") from e
+                self._note_connection_error("reset", str(e))
                 action = ("retry", str(e))
             finally:
                 if response is not None:
@@ -1847,8 +1872,7 @@ class FileJob:
                     return
                 status = response.status_code
                 if status == 429:
-                    if self._tuner is not None:
-                        self._tuner.on_error("429")
+                    self._note_connection_error("429")
                     action = ("wait", response)
                 elif status in (401, 403):
                     action = ("resolve", request_url)
@@ -1919,8 +1943,7 @@ class FileJob:
                         self._range_ignored is not None and self._range_ignored.is_set()):
                     return
                 reason = str(e)
-                if self._tuner is not None and _is_reset_reason(reason):
-                    self._tuner.on_error("reset")
+                self._note_connection_error("reset", reason)
                 action = ("retry", reason)
             finally:
                 if response is not None:
