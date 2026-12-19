@@ -53,3 +53,30 @@ def test_file_and_queue_widgets_smoke(app):
     assert panel.topLevelItem(0).text(3)
     assert panel.topLevelItem(0).child(0).data(0, ROLE_META)["task_id"] == "ui-task"
     panel.close()
+
+
+def test_queue_verification_only_snapshot_preserves_download_rows(app):
+    first = FileSpec("a.gguf", 10, state="completed", done_bytes=10,
+                     verify_state="verified", verify_done=10)
+    second = FileSpec("b.gguf", 20, state="completed", done_bytes=20,
+                      verify_state="pending")
+    task = Task("o/r", files=[first, second], task_id="verify-only",
+                state="Completed")
+    panel = QueuePanel()
+    panel.rebuild([task])
+    top = panel.topLevelItem(0)
+    before = (top.text(3), top.text(4), top.text(5), top.text(6),
+              panel.topLevelItem(0).child(0).text(3),
+              panel.topLevelItem(0).child(0).text(6))
+    record = {"path": "a.gguf", "state": "verifying", "progress": 37.5,
+              "error": ""}
+
+    # This is intentionally not a full task.snapshot(): SHA updates must not
+    # need download fields or erase the other file's verification state.
+    panel.update_rows([{"id": task.id, "file_verify": [record]}])
+
+    assert (top.text(3), top.text(4), top.text(5), top.text(6),
+            top.child(0).text(3), top.child(0).text(6)) == before
+    assert top.child(0).text(7) == panel.verification_text(record)
+    assert top.child(1).text(7) == panel.verification_text(second)
+    panel.close()

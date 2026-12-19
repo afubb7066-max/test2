@@ -45,11 +45,14 @@ def _fit_color(level: str) -> str:
             "red": theme.COLOR_RED}.get(level, "")
 
 
-def _fit_text(level: str, badge: str, warning: str = "") -> str:
+def _fit_text(level: str, badge: str, warning: str = "",
+              moe_offload: bool = False) -> str:
     txt = {"green": i18n.tr("fit_green"), "yellow": i18n.tr("fit_yellow"),
            "red": i18n.tr("fit_red")}.get(level, "")
     if warning == "low_free_ram":
         txt += " " + i18n.tr("fit_warning_low_ram")
+    if moe_offload and level == "yellow":
+        txt += " " + i18n.tr("fit_warning_moe")
     badges = []
     if badge == "best":
         badges.append(i18n.tr("badge_best"))
@@ -522,7 +525,12 @@ class QuantPickerPanel(QWidget):
         for i in range(self.scope_combo.count()):
             if self.scope_combo.itemData(i) == "":
                 self.scope_combo.setItemText(i, i18n.tr("scope_root"))
-        self._refresh_fit_column()
+        # Rebuild dynamic rows so file counts, scope names, fit warnings and
+        # MoE guidance all use the newly selected language.
+        if self._current_repo in self._payloads:
+            self._rebuild()
+        else:
+            self._refresh_fit_column()
         if self.empty.isVisible():
             self.empty.setText(i18n.tr("no_quant_scope"))
         self._resize_columns()
@@ -595,7 +603,8 @@ class QuantPickerPanel(QWidget):
                     "group_key": g["group_key"], "scope": g.get("scope", ""),
                     "kind": g["kind"], "label": g["base_label"],
                     "fit": (g.get("fit_level", ""), g.get("badge", "")),
-                    "warning": g.get("fit_warning", "")}
+                    "warning": g.get("fit_warning", ""),
+                    "moe_offload": g.get("fit_offload", False)}
             row.setData(0, ROLE_META, meta)
             row.setData(0, ROLE_KIND, "group")
             row.setFlags(Qt.ItemFlag.ItemIsEnabled |
@@ -619,7 +628,8 @@ class QuantPickerPanel(QWidget):
         for row in self._rows.values():
             meta = row.data(0, ROLE_META) or {}
             level, badge = meta.get("fit", ("", ""))
-            row.setText(2, _fit_text(level, badge, meta.get("warning", "")))
+            row.setText(2, _fit_text(level, badge, meta.get("warning", ""),
+                                     meta.get("moe_offload", False)))
 
     def _refresh_fit_column(self) -> None:
         self._render_fit_rows()
@@ -737,19 +747,20 @@ class QueuePanel(QTreeWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setLayoutDirection(Qt.LeftToRight)
-        self.setColumnCount(7)
-        self.setHeaderLabels(["", "", "", "", "", "", ""])
+        self.setColumnCount(8)
+        self.setHeaderLabels(["", "", "", "", "", "", "", ""])
         self.setAlternatingRowColors(True)
         self.setUniformRowHeights(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._task_rows: dict = {}
         self._file_rows: dict = {}     # (tid, path) -> (last_done, last_state)
+        self._verify_rows: dict = {}   # (tid, path) -> latest verification record
 
     def headers(self) -> None:
         self.setHeaderLabels([
             i18n.tr("repo"), i18n.tr("files"), i18n.tr("size"),
             i18n.tr("progress"), i18n.tr("speed"), i18n.tr("eta"),
-            i18n.tr("status")])
+            i18n.tr("status"), i18n.tr("sha256")])
         self.setColumnWidth(0, 300)
         self.setColumnWidth(1, 70)
         self.setColumnWidth(2, 110)
@@ -757,6 +768,7 @@ class QueuePanel(QTreeWidget):
         self.setColumnWidth(4, 100)
         self.setColumnWidth(5, 90)
         self.setColumnWidth(6, 160)
+        self.setColumnWidth(7, 145)
 
     def rebuild(self, tasks: list) -> None:
         """Full rebuild ONLY on add/remove/reorder (not on progress ticks)."""
@@ -764,6 +776,7 @@ class QueuePanel(QTreeWidget):
             self.clear()
             self._task_rows.clear()
             self._file_rows.clear()
+            self._verify_rows.clear()
             for t in tasks:
                 item = QTreeWidgetItem()
                 item.setData(0, ROLE_META, {"task_id": t.id})
@@ -774,6 +787,7 @@ class QueuePanel(QTreeWidget):
                 item.setText(4, i18n.fmt_speed(t.speed))
                 item.setText(5, i18n.fmt_eta(t.eta))
                 item.setText(6, self.state_text(t))
+                item.setText(7, self.verification_summary(t.files))
                 self._color_status(item, t)
                 self.addTopLevelItem(item)
                 self._task_rows[t.id] = item
@@ -784,42 +798,157 @@ class QueuePanel(QTreeWidget):
                     child.setText(2, i18n.fmt_size(f.size))
                     child.setText(3, f"{f.progress:.0f}%")
                     child.setText(6, self.file_state_text(f))
+                    child.setText(7, self.verification_text(f))
+                    self._color_verification(child, f)
                     child.setData(0, ROLE_META, {"task_id": t.id, "path": f.path})
                     item.addChild(child)
                     self._file_rows[(t.id, f.path)] = (f.done_bytes, f.state)
+                    self._verify_rows[(t.id, f.path)] = {
+                        "path": f.path,
+                        "state": self._verify_value(f, "state", "not_requested"),
+                        "progress": self._verify_progress(f),
+                        "error": self._verify_value(f, "verify_error", "") or
+                                 self._verify_value(f, "error", "") or "",
+                    }
         self.headers()
 
     def update_rows(self, snapshots: list) -> None:
-        """Per-row update in place (fix #21)."""
+        """Update rows in place, including verification-only snapshots.
+
+        SHA progress is emitted independently of download progress.  A partial
+        snapshot therefore must not require download fields, or clear the
+        verification text of rows which were not included in that snapshot.
+        """
         for snap in snapshots:
             tid = snap["id"]
             item = self._task_rows.get(tid)
             if item is None:
                 continue
-            item.setText(3, f"{snap['progress']:.1f}%")
-            item.setText(4, i18n.fmt_speed(snap["speed"]))
-            item.setText(5, i18n.fmt_eta(snap["eta"]))
-            item.setText(6, self.state_text(snap))
-            self._color_status(item, snap)
-            files = snap.get("files") or []
-            for row_idx, f in enumerate(files):
-                path, size, done, state, prog = f
-                key = (tid, path)
-                child = item.child(row_idx)
-                if child is None:
-                    # Be tolerant of a changed file order after a queue reload.
-                    for i in range(item.childCount()):
-                        meta = item.child(i).data(0, ROLE_META) or {}
-                        if meta.get("path") == path:
-                            child = item.child(i)
-                            break
-                if child is None:
-                    continue
-                child.setText(3, f"{prog:.0f}%")
-                child.setText(6, self.file_state_text({"state": state}))
-                self._file_rows[key] = (done, state)
+
+            if "progress" in snap:
+                item.setText(3, f"{snap['progress']:.1f}%")
+            if "speed" in snap:
+                item.setText(4, i18n.fmt_speed(snap["speed"]))
+            if "eta" in snap:
+                item.setText(5, i18n.fmt_eta(snap["eta"]))
+            if "state" in snap:
+                item.setText(6, self.state_text(snap))
+                self._color_status(item, snap)
+
+            verify_rows = snap.get("file_verify")
+            if verify_rows is not None:
+                for record in verify_rows:
+                    path = record.get("path", "")
+                    self._verify_rows[(tid, path)] = record
+                # Keep a task-wide summary even when this is only one file's
+                # verification update.  Rebuild initializes the other rows.
+                records = []
+                for i in range(item.childCount()):
+                    meta = item.child(i).data(0, ROLE_META) or {}
+                    record = self._verify_rows.get((tid, meta.get("path")))
+                    if record is not None:
+                        records.append(record)
+                item.setText(7, self.verification_summary(records or verify_rows))
+
+            files = snap.get("files")
+            if files is not None:
+                for row_idx, f in enumerate(files):
+                    path, size, done, state, prog = f
+                    key = (tid, path)
+                    child = item.child(row_idx)
+                    if child is None:
+                        # Be tolerant of a changed file order after a queue reload.
+                        for i in range(item.childCount()):
+                            meta = item.child(i).data(0, ROLE_META) or {}
+                            if meta.get("path") == path:
+                                child = item.child(i)
+                                break
+                    if child is None:
+                        continue
+                    child.setText(3, f"{prog:.0f}%")
+                    child.setText(6, self.file_state_text({"state": state}))
+                    self._file_rows[key] = (done, state)
+
+            # Verification records are keyed by path, so they can be applied
+            # without a parallel ``files`` array in the snapshot.
+            if verify_rows is not None:
+                for i in range(item.childCount()):
+                    child = item.child(i)
+                    meta = child.data(0, ROLE_META) or {}
+                    verify = self._verify_rows.get((tid, meta.get("path")))
+                    if verify is None:
+                        continue
+                    child.setText(7, self.verification_text(verify))
+                    self._color_verification(child, verify)
 
     # -------------------------------------------------------------- helpers
+    @staticmethod
+    def _verify_value(file_or_record, key: str, default=None):
+        if isinstance(file_or_record, dict):
+            return file_or_record.get(key, default)
+        if key == "state":
+            return getattr(file_or_record, "verify_state", default)
+        return getattr(file_or_record, key, default)
+
+    def _verify_progress(self, file_or_record) -> float:
+        if isinstance(file_or_record, dict):
+            value = file_or_record.get("progress",
+                           file_or_record.get("verify_progress", 0))
+        else:
+            value = getattr(file_or_record, "verify_progress", 0)
+        if callable(value):
+            value = value()
+        return float(value or 0)
+
+    def verification_text(self, file_or_record) -> str:
+        state = self._verify_value(file_or_record, "state", "not_requested") or "not_requested"
+        if state == "verifying":
+            return i18n.tr("verify_verifying", pct=self._verify_progress(file_or_record))
+        return {
+            "pending": i18n.tr("verify_pending"),
+            "verified": i18n.tr("verify_verified"),
+            "failed": i18n.tr("verify_failed"),
+            "disabled": i18n.tr("verify_disabled"),
+            "unavailable": i18n.tr("verify_unavailable"),
+            "skipped_large": i18n.tr("verify_skipped_large"),
+        }.get(state, i18n.tr("verify_not_requested"))
+
+    def verification_summary(self, files) -> str:
+        records = list(files or [])
+        states = [self._verify_value(f, "state", "not_requested") or "not_requested"
+                  for f in records]
+        if "failed" in states:
+            return i18n.tr("verify_failed")
+        if "verifying" in states:
+            progress = [self._verify_progress(f) for f in records
+                        if self._verify_value(f, "state", "") == "verifying"]
+            return i18n.tr("verify_verifying", pct=max(progress or [0]))
+        if "pending" in states:
+            return i18n.tr("verify_pending")
+        if states and all(state == "verified" for state in states):
+            return i18n.tr("verify_verified")
+        if "skipped_large" in states:
+            return i18n.tr("verify_skipped_large")
+        if "disabled" in states:
+            return i18n.tr("verify_disabled")
+        if "unavailable" in states:
+            return i18n.tr("verify_unavailable")
+        return i18n.tr("verify_not_requested")
+
+    def _color_verification(self, item, file_or_record) -> None:
+        state = self._verify_value(file_or_record, "state", "not_requested")
+        color = {
+            "verified": theme.COLOR_GREEN,
+            "failed": theme.COLOR_RED,
+            "verifying": theme.COLOR_YELLOW,
+            "pending": theme.COLOR_YELLOW,
+            "skipped_large": theme.COLOR_YELLOW,
+        }.get(state, theme.COLOR_MUTED)
+        item.setForeground(7, QColor(color))
+        error = self._verify_value(file_or_record, "verify_error", "") or \
+            self._verify_value(file_or_record, "error", "") or ""
+        item.setToolTip(7, theme.ltr_isolate(error) if error else "")
+
     def state_text(self, t) -> str:
         state = t["state"] if isinstance(t, dict) else t.state
         base = i18n.tr("state_" + state)

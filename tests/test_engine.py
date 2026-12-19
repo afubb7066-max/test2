@@ -338,6 +338,26 @@ def test_link_file_revision_and_dataset(server, tmp_path):
     eng.shutdown()
 
 
+def test_auto_tuner_shared_by_multiple_files(server, tmp_path):
+    """The task-wide tuner path must still preserve every chunk's bytes."""
+    dest = tmp_path / "out"
+    cfg = make_cfg(server.server_address[1], tmp_path,
+                   auto_connections=True, max_connections=8,
+                   max_connections_per_task=4, auto_connections_window=0.05,
+                   auto_connections_cooldown=0, verify_sha256=False)
+    eng = make_engine(cfg, tmp_path)
+    task = Task(repo_id="owner/repo", files=[
+        FileSpec("a.bin", len(DATA), DATA_SHA),
+        FileSpec("b.bin", len(DATA), DATA_SHA),
+    ], dest_root=str(dest), task_id="shared-tuner")
+    eng.add_task(task)
+    eng.start_task(task.id)
+    assert wait_terminal(task, timeout=40) == "Completed", task.error
+    assert (dest / "owner" / "repo" / "a.bin").read_bytes() == DATA
+    assert (dest / "owner" / "repo" / "b.bin").read_bytes() == DATA
+    eng.shutdown()
+
+
 def test_link_file_can_be_disabled(server, tmp_path):
     port = server.server_address[1]
     dest = tmp_path / "out"

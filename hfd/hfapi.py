@@ -13,10 +13,19 @@ serves bytes from Xet storage, but a plain GET+Range needs no hf_xet client.
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import urljoin, urlsplit
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")     # fix #26: never use Xet
 
 MIRROR_WARNING = "hf-mirror"
+
+
+def _origin(url: str) -> tuple:
+    parts = urlsplit(url or "")
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, (parts.hostname or "").lower(), port
 
 
 def _license_from_card_or_tags(info) -> str:
@@ -159,6 +168,75 @@ class HfClient:
                           repo_type=repo_type or "model",
                           revision=revision or "main",
                           endpoint=self.endpoint)
+
+    # ------------------------------------------------------- bounded Range I/O
+    def read_range(self, repo_id: str, filename: str, repo_type: str = "model",
+                   revision: str = "main", start: int = 0, end: int | None = None,
+                   proxy: str = "") -> bytes:
+        """Return a bounded byte range without downloading the whole file.
+
+        The token-bearing session is used only for the configured Hub origin
+        (including same-origin redirects).  A signed CDN redirect uses the
+        plain session, so credentials never leak to a third-party host.
+        """
+        start = max(0, int(start))
+        end = start + 65535 if end is None else int(end)
+        if end < start:
+            raise ValueError("invalid Range end")
+        expected = end - start + 1
+        url = self.resolve_url(repo_id, filename, repo_type, revision)
+        import requests
+        auth = requests.Session()
+        plain = requests.Session()
+        proxy_map = {"http": proxy, "https": proxy} if proxy else {}
+        for session in (auth, plain):
+            session.headers["User-Agent"] = "HFD-Downloader/2.0"
+            session.headers["Accept-Encoding"] = "identity"
+            session.proxies = proxy_map
+        if self.token:
+            auth.headers["Authorization"] = "Bearer " + self.token
+        try:
+            for _ in range(6):
+                session = auth if _origin(url) == _origin(self.endpoint) else plain
+                response = None
+                try:
+                    response = session.get(
+                        url, headers={"Range": f"bytes={start}-{end}"},
+                        allow_redirects=False, stream=True, timeout=(15, 60))
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("Location", "")
+                        if not location:
+                            raise HfError("redirect without Location", response.status_code)
+                        url = urljoin(url, location)
+                        continue
+                    if response.status_code != 206:
+                        raise HfError(
+                            "server did not honor GGUF Range request (HTTP %s)"
+                            % response.status_code, response.status_code)
+                    content_range = response.headers.get("Content-Range", "")
+                    match = re.match(r"bytes\s+(\d+)-", content_range, re.IGNORECASE)
+                    if match and int(match.group(1)) != start:
+                        raise HfError("unexpected Content-Range for GGUF metadata",
+                                      response.status_code)
+                    chunks = []
+                    received = 0
+                    for block in response.iter_content(64 * 1024):
+                        if received >= expected:
+                            break
+                        take = min(len(block), expected - received)
+                        if take:
+                            chunks.append(block[:take])
+                            received += take
+                        if received >= expected:
+                            break
+                    return b"".join(chunks)
+                finally:
+                    if response is not None:
+                        response.close()
+            raise HfError("too many redirects while reading GGUF metadata")
+        finally:
+            auth.close()
+            plain.close()
 
     # ------------------------------------------------------------- errors
     def _translate(self, e: Exception, ctx: str) -> HfError:

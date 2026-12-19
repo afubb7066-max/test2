@@ -34,8 +34,9 @@ DEFAULTS = {
     "hf_endpoint": "https://huggingface.co",
     "proxy": "",
     "max_connections": 32,                      # global cap (fix #9)
-    "max_connections_per_file": 32,             # auto-tuner per-file ceiling
-    "auto_connections": True,                   # adaptive per-file connections
+    "max_connections_per_task": 32,             # auto-tuner task-wide ceiling
+    "max_connections_per_file": 32,             # legacy saved-setting alias
+    "auto_connections": True,                   # adaptive task-wide connections
     "auto_connections_window": 6.0,
     "auto_connections_threshold": 0.10,
     "auto_connections_cooldown": 40.0,
@@ -45,6 +46,8 @@ DEFAULTS = {
     "chunk_size_mb": 32,                        # fix #7: 32 MiB, configurable
     "speed_limit_mbps": 0,                      # 0 = unlimited
     "verify_sha256": True,
+    # 0 verifies every file; a positive value skips files above this size.
+    "verify_sha256_max_mb": 0,
     "save_link_file": True,                     # <model>/huggingface-link.txt
     "include_patterns": "",                     # comma/newline glob or regex
     "exclude_patterns": "",
@@ -192,6 +195,10 @@ def load() -> dict:
                 cfg[k].update(v)
             elif k in cfg:
                 cfg[k] = v
+    # Migrate the old per-file tuner ceiling without losing a saved value.
+    if isinstance(data, dict) and "max_connections_per_file" in data and \
+            "max_connections_per_task" not in data:
+        cfg["max_connections_per_task"] = data["max_connections_per_file"]
     # sanity
     cfg["output_dir"] = str(cfg["output_dir"]).strip() or DEFAULTS["output_dir"]
     _CACHE = cfg
@@ -235,12 +242,18 @@ def validate_settings(cfg: dict) -> list:
         value = str(cfg.get(key, "") or "")
         if not re.match(r"^(?:[01]?\d|2[0-3]):[0-5]\d$", value):
             errors.append(f"{key} must be a valid HH:MM time")
-    for key in ("max_connections", "max_connections_per_file"):
+    for key in ("max_connections", "max_connections_per_task",
+                "max_connections_per_file"):
         try:
             if int(cfg.get(key, 1)) < 1:
                 errors.append(f"{key} must be at least 1")
         except (TypeError, ValueError):
             errors.append(f"{key} must be an integer")
+    try:
+        if float(cfg.get("verify_sha256_max_mb", 0) or 0) < 0:
+            errors.append("verify_sha256_max_mb must not be negative")
+    except (TypeError, ValueError):
+        errors.append("verify_sha256_max_mb must be a number")
     return errors
 
 
