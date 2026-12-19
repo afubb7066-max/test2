@@ -10,7 +10,9 @@ Main window (PySide6, RTL-ready, fix #20):
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,10 +20,11 @@ import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout,
-                               QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSplitter, QStatusBar, QTabWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
+                               QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QPushButton,
+                               QSplitter, QStatusBar, QTabWidget, QVBoxLayout,
+                               QWidget)
 
 from .. import config, i18n, linkparse, quant, fit, hardware, security
 from ..engine import Engine
@@ -31,10 +34,27 @@ from .dialogs import ConflictDialog, SettingsDialog
 from .widgets import DownloadFilesView, QueuePanel, SearchPanel
 
 GB = 1024 ** 3
+_LEGACY_LOG_RE = re.compile(
+    r"^\[(?P<timestamp>\d{2}:\d{2}:\d{2})\]\s*"
+    r"(?:\[(?P<level>[A-Za-z]+)\]\s*)?(?P<message>.*)$",
+    re.DOTALL)
+
+
+def _log_message(record: dict) -> str:
+    message = str(record.get("message", ""))
+    details = []
+    for key in ("path", "host", "reason"):
+        value = record.get(key)
+        if value and str(value) not in message:
+            details.append(f"{key}={value}")
+    if details:
+        message += " | " + " ".join(details)
+    return message
 
 
 class Bridge(QObject):
     sig_log = Signal(str)
+    sig_log_record = Signal(object)
     sig_progress = Signal(list)
     sig_queue = Signal()
     sig_conflict = Signal(str, str, int, int)
@@ -59,12 +79,14 @@ class MainWindow(QMainWindow):
         self._shutdown_box = None
         self._shutdown_timer = None
         self._shutdown_remaining = 60
+        self._log_records: list = []
 
         self.bridge = Bridge()
         self.engine = Engine(
             get_cfg=self._live_cfg,
             events={
                 "log": self.bridge.sig_log.emit,
+                "log_record": self.bridge.sig_log_record.emit,
                 "progress": self.bridge.sig_progress.emit,
                 "queue_changed": self.bridge.sig_queue.emit,
                 "conflict": lambda tid, p, l, r:
@@ -131,6 +153,7 @@ class MainWindow(QMainWindow):
         dl_lay.setContentsMargins(8, 8, 8, 8)
 
         self.link_input = QPlainTextEdit()
+        self.link_input.setLayoutDirection(Qt.LeftToRight)
         self.link_input.setPlaceholderText(i18n.tr("link_hint"))
         self.link_input.setMaximumHeight(76)
         dl_lay.addWidget(self.link_input)
@@ -140,6 +163,7 @@ class MainWindow(QMainWindow):
         self.btn_fetch.setObjectName("primary")
         self.btn_clear = QPushButton()
         self.recent = QComboBox()
+        self.recent.setLayoutDirection(Qt.LeftToRight)
         self.recent.setMinimumWidth(160)
         row1.addWidget(self.btn_fetch)
         row1.addWidget(self.btn_clear)
@@ -187,9 +211,24 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(Qt.Orientation.Vertical)
         self.queue = QueuePanel()
+        log_tools = QHBoxLayout()
+        self.log_filter = QLineEdit()
+        self.log_filter.setLayoutDirection(Qt.LeftToRight)
+        self.log_filter.setPlaceholderText(i18n.tr("log_filter"))
+        self.log_filter.setClearButtonEnabled(True)
+        self.btn_log_copy = QPushButton(i18n.tr("log_copy"))
+        self.btn_log_clear = QPushButton(i18n.tr("log_clear"))
+        self.btn_log_save = QPushButton(i18n.tr("log_save"))
+        log_tools.addWidget(self.log_filter, 1)
+        log_tools.addWidget(self.btn_log_copy)
+        log_tools.addWidget(self.btn_log_clear)
+        log_tools.addWidget(self.btn_log_save)
+        q_lay.addLayout(log_tools)
         self.log = QPlainTextEdit()
+        self.log.setLayoutDirection(Qt.LeftToRight)
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(3000)
+        self.log.setPlaceholderText(i18n.tr("log_hint"))
         split.addWidget(self.queue)
         split.addWidget(self.log)
         split.setSizes([430, 160])
@@ -221,6 +260,11 @@ class MainWindow(QMainWindow):
         self.search.query.returnPressed.connect(lambda: None)
 
         self.bridge.sig_log.connect(self._log)
+        self.bridge.sig_log_record.connect(self._log_record)
+        self.log_filter.textChanged.connect(self._refresh_log_view)
+        self.btn_log_copy.clicked.connect(self._copy_log)
+        self.btn_log_clear.clicked.connect(self._clear_log)
+        self.btn_log_save.clicked.connect(self._save_log)
         self.bridge.sig_progress.connect(self.queue.update_rows)
         self.bridge.sig_progress.connect(lambda _: self._update_status_bar())
         self.bridge.sig_queue.connect(self._queue_changed)
@@ -263,6 +307,13 @@ class MainWindow(QMainWindow):
         self.queue.headers()
         self.tree.retranslate()
         self.search.retranslate()
+        theme.apply_text_direction(self, i18n.language())
+        self.info_bar.setToolTip(i18n.tr("link_hint"))
+        self.log.setPlaceholderText(i18n.tr("log_hint"))
+        self.log_filter.setPlaceholderText(i18n.tr("log_filter"))
+        self.btn_log_copy.setText(i18n.tr("log_copy"))
+        self.btn_log_clear.setText(i18n.tr("log_clear"))
+        self.btn_log_save.setText(i18n.tr("log_save"))
         self._update_hw_bar()
         self._refresh_summary()
         self._update_status_bar()
@@ -310,6 +361,7 @@ class MainWindow(QMainWindow):
             msg = i18n.tr("fetch_error") + ":\n" + "\n".join(
                 f"{ln} — {why}" for ln, why in invalid[:6])
             self.info_bar.setText(msg)
+            self.info_bar.setToolTip(i18n.tr("link_hint"))
             return
         if not parsed:
             self.info_bar.setText(i18n.tr("link_hint"))
@@ -409,7 +461,7 @@ class MainWindow(QMainWindow):
     def _on_fetch_error(self, link: str, err: str):
         cur = self.info_bar.text()
         self.info_bar.setText((cur + "\n" if cur else "") +
-                              f"{link}: {err}")
+                              f"{theme.ltr_isolate(link)}: {theme.ltr_isolate(err)}")
 
     def _on_fetch_done(self):
         self._fetching = False
@@ -421,9 +473,10 @@ class MainWindow(QMainWindow):
         parts = []
         for p in self._fetch_results.values():
             info = p.get("info") or {}
-            seg = [f"<b>{p['repo_id']}</b>"]
+            seg = [f"<b>{theme.ltr_isolate(p['repo_id'])}</b>"]
             if info.get("license"):
-                seg.append(f'{i18n.tr("license")}: {info["license"]}')
+                seg.append(f'{i18n.tr("license")}: '
+                           f'{theme.ltr_isolate(info["license"])}')
             if info.get("downloads"):
                 seg.append(f'{i18n.tr("downloads")}: {info["downloads"]:,}')
             if info.get("gated"):
@@ -462,8 +515,9 @@ class MainWindow(QMainWindow):
         except OSError:
             free = 0
         self.lbl_summary.setText(i18n.tr(
-            "selected_summary", n=n, size=i18n.fmt_size(total),
-            free=i18n.fmt_size(free)))
+            "selected_summary", n=n,
+            size=theme.ltr_isolate(i18n.fmt_size(total)),
+            free=theme.ltr_isolate(i18n.fmt_size(free))))
 
     @staticmethod
     def _queue_file_key(task) -> tuple:
@@ -504,7 +558,8 @@ class MainWindow(QMainWindow):
             config.add_recent_repo(self.cfg, repo_id)
             config.save(self.cfg)
             self._refresh_recent()
-            self.info_bar.setText(i18n.tr("added_to_queue", repo=repo_id))
+            self.info_bar.setText(i18n.tr(
+                "added_to_queue", repo=theme.ltr_isolate(repo_id)))
 
     def _confirm_duplicate(self, repo_id: str) -> bool:
         ret = QMessageBox.question(
@@ -524,7 +579,7 @@ class MainWindow(QMainWindow):
     def _refresh_recent(self):
         self.recent.clear()
         for rid in self.cfg.get("recent_repos", []):
-            self.recent.addItem(rid, rid)
+            self.recent.addItem(theme.ltr_isolate(rid), rid)
 
     # ------------------------------------------------------------- queue
     def _queue_changed(self):
@@ -635,10 +690,13 @@ class MainWindow(QMainWindow):
             vram = hw.unified_gb if unified else hw.vram_gb
             suffix = "  " + i18n.tr("hardware_note_manual") if note else ""
             text = (
-                f'{i18n.tr("vram")}: {vram:.1f} GB '
-                f'[{hw.gpu_names}]  |  {i18n.tr("ram")}: '
-                f'{hw.ram_free_gb:.1f}/{hw.ram_total_gb:.1f} GB  |  '
-                f'{i18n.tr("ctx")}: {cfg.get("context_length", 8192)}{suffix}')
+                f'{i18n.tr("vram")}: '
+                f'{theme.ltr_isolate(f"{vram:.1f} GB")}  '
+                f'{theme.ltr_isolate(f"[{hw.gpu_names}]")}  |  '
+                f'{i18n.tr("ram")}: '
+                f'{theme.ltr_isolate(f"{hw.ram_free_gb:.1f}/{hw.ram_total_gb:.1f} GB")}  |  '
+                f'{i18n.tr("ctx")}: '
+                f'{theme.ltr_isolate(str(cfg.get("context_length", 8192)))}{suffix}')
             # Qt widgets may only be touched from the GUI thread.
             self.bridge.sig_hw.emit(text)
 
@@ -647,8 +705,88 @@ class MainWindow(QMainWindow):
         th.start()
 
     # ------------------------------------------------------------- events
+    @staticmethod
+    def _format_log_record(record: dict) -> str:
+        timestamp = record.get("timestamp", "")
+        level = str(record.get("level", "info") or "info").upper()
+        prefix = f"[{timestamp}]" if timestamp else ""
+        if level != "INFO":
+            prefix += f" [{level}]"
+        return (prefix + " " if prefix else "") + _log_message(record)
+
     def _log(self, msg: str):
-        self.log.appendPlainText(msg)
+        # Engine's legacy callback already has ``[time] [level]``.  Parse it
+        # into the structured representation so neither the UI nor the file
+        # handler adds a second timestamp/level.
+        text = str(msg)
+        match = _LEGACY_LOG_RE.match(text)
+        if match:
+            self._log_record({
+                "message": match.group("message"),
+                "level": match.group("level") or "info",
+                "timestamp": match.group("timestamp"),
+            })
+        else:
+            self._log_record({"message": text, "level": "info", "timestamp": ""})
+
+    def _log_record(self, record):
+        if not isinstance(record, dict):
+            self._log(str(record))
+            return
+        record = dict(record)
+        record.setdefault("message", "")
+        record.setdefault("level", "info")
+        self._log_records.append(record)
+        del self._log_records[:-3000]
+        # main.py installs the rotating file handler on the root logger.  Do
+        # not fall back to logging.lastResort when the application has no file
+        # handler (for example in unit tests), which would print to stderr.
+        logger = logging.getLogger("hfd")
+        if logger.hasHandlers():
+            level_name = str(record.get("level", "info")).upper()
+            level = getattr(logging, level_name, logging.INFO)
+            if level_name == "WARN":
+                level = logging.WARNING
+            # The rotating file handler supplies its own timestamp and level;
+            # do not duplicate the record's UI prefix in the file.
+            logger.log(level, "%s", _log_message(record))
+        if self.log_filter.text().strip():
+            self._refresh_log_view()
+        else:
+            self.log.appendPlainText(self._format_log_record(record))
+
+    def _refresh_log_view(self, _text: str = ""):
+        query = self.log_filter.text().strip().lower()
+        if not query:
+            self.log.setPlainText("\n".join(
+                self._format_log_record(record) for record in self._log_records))
+            return
+        lines = []
+        for record in self._log_records:
+            haystack = " ".join(str(record.get(key, "")) for key in
+                                ("message", "level", "path", "host", "reason")).lower()
+            if query in haystack:
+                lines.append(self._format_log_record(record))
+        self.log.setPlainText("\n".join(lines))
+
+    def _copy_log(self):
+        QApplication.clipboard().setText(self.log.toPlainText())
+
+    def _clear_log(self):
+        self._log_records.clear()
+        self.log.clear()
+
+    def _save_log(self):
+        path, _selected = QFileDialog.getSaveFileName(
+            self, i18n.tr("log_save"), "", "Text files (*.log *.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self.log.toPlainText())
+        except OSError as exc:
+            QMessageBox.warning(self, i18n.tr("log_save"),
+                                i18n.tr("log_save_failed", err=str(exc)))
 
     def _update_status_bar(self):
         total_speed = sum(t.speed for t in self.engine.tasks

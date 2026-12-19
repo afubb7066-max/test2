@@ -168,11 +168,14 @@ def make_sparse(fh) -> None:
 
 
 def fsync_file(fh) -> None:
-    try:
-        fh.flush()
-        os.fsync(fh.fileno())
-    except Exception:
-        pass
+    """Flush and durably sync a regular file, reporting failures to callers.
+
+    Silently ignoring fsync errors makes a resume-state update or final rename
+    look successful when the data may not have reached stable storage.  The
+    callers that need best-effort behavior can handle the exception themselves.
+    """
+    fh.flush()
+    os.fsync(fh.fileno())
 
 
 # ---------------------------------------------------------------- atomic json

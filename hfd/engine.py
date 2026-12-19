@@ -32,10 +32,32 @@ READ_BLOCK = 1024 * 1024
 USER_AGENT = "HFD-Downloader/2.0 (parallel-resumable; +https://huggingface.co)"
 LINK_FILE_NAME = "huggingface-link.txt"
 MB = 1024 * 1024
+REQUEST_TIMEOUT = (15, 120)       # chunk reads may be slow between blocks
+RESOLVE_TIMEOUT = (15, 60)        # small resolve/probe responses
+STATE_SAVE_INTERVAL = 30.0
 
 
 class FileError(Exception):
     """Fatal per-file error (no more retries)."""
+
+
+class RangeIgnored(FileError):
+    """The server returned a full response to a partial Range request."""
+
+
+def _is_reset_reason(reason) -> bool:
+    text = str(reason).lower()
+    return any(token in text for token in (
+        "connectionreset", "connection reset", "econnreset", "10054"))
+
+
+def _redact_log_text(reason) -> str:
+    """Keep network diagnostics useful without copying signed URL secrets."""
+    text = str(reason)
+    text = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1<redacted>@", text)
+    text = re.sub(r"(?i)([?&][a-z0-9_.-]+)=[^\s&]*",
+                  r"\1=<redacted>", text)
+    return text[:400]
 
 
 class ConnectionLimiter:
@@ -77,6 +99,132 @@ class ConnectionLimiter:
     def active(self) -> int:
         with self._condition:
             return self._active
+
+
+class AutoConnectionTuner:
+    """Adapt one file's connection target using interruptible speed windows.
+
+    The first window establishes a baseline and starts a trial.  A later
+    window keeps the trial only when throughput improves by ``threshold``;
+    otherwise it restores the previous target and cools down.  Reset/429
+    events reduce the target immediately and also start a cooldown.
+    """
+
+    def __init__(self, initial: int = 8, max_connections: int = 32,
+                 global_limit: int | None = None, window: float = 6.0,
+                 threshold: float = 0.10, cooldown: float = 40.0,
+                 on_change=None, clock=None, initial_bytes: int = 0):
+        self._lock = threading.RLock()
+        self._clock = clock or time.monotonic
+        self.max_connections = max(1, int(max_connections or 1))
+        self.global_limit = max(1, int(global_limit or self.max_connections))
+        self.window = max(0.001, float(window))
+        self.threshold = max(0.0, float(threshold))
+        self.cooldown = max(0.0, float(cooldown))
+        self._on_change = on_change
+        self._connections = max(1, min(int(initial or 1), self._cap_locked()))
+        self._last_sample = self._clock()
+        self._last_bytes = max(0, int(initial_bytes or 0))
+        self._baseline = None
+        self._pending = None
+        self._cooldown_until = 0.0
+
+    def _cap_locked(self) -> int:
+        return max(1, min(self.max_connections, self.global_limit))
+
+    @property
+    def connections(self) -> int:
+        with self._lock:
+            return self._connections
+
+    def _notify_locked(self, old: int, new: int, speed: float) -> None:
+        if old != new and self._on_change is not None:
+            self._on_change(old, new, speed)
+
+    def set_global_limit(self, limit: int) -> None:
+        with self._lock:
+            self.global_limit = max(1, int(limit or 1))
+            old = self._connections
+            new = min(old, self._cap_locked())
+            if new != old:
+                self._connections = new
+                self._pending = None
+                self._baseline = None
+                self._cooldown_until = self._clock() + self.cooldown
+                self._notify_locked(old, new, 0.0)
+
+    def sample(self, done_bytes: int, now: float | None = None) -> int:
+        with self._lock:
+            now = self._clock() if now is None else float(now)
+            current_bytes = max(0, int(done_bytes or 0))
+            if self._last_bytes is None:
+                self._last_bytes = current_bytes
+                self._last_sample = now
+                return self._connections
+            elapsed = now - self._last_sample
+            if elapsed < self.window:
+                return self._connections
+            speed = max(0.0, (current_bytes - self._last_bytes) / max(elapsed, 0.001))
+            self._last_sample = now
+            self._last_bytes = current_bytes
+            if now < self._cooldown_until:
+                return self._connections
+
+            cap = self._cap_locked()
+            if self._pending is None:
+                self._baseline = speed
+                if speed <= 0 or self._connections >= cap:
+                    return self._connections
+                old = self._connections
+                step = 4 if old <= 16 else 8
+                new = min(cap, old + step)
+                self._pending = (old, new, speed)
+                self._connections = new
+                self._notify_locked(old, new, speed)
+                return new
+
+            previous, trial, baseline = self._pending
+            if speed >= baseline * (1.0 + self.threshold):
+                self._baseline = speed
+                if trial >= cap:
+                    self._pending = None
+                    return trial
+                step = 4 if trial <= 16 else 8
+                following = min(cap, trial + step)
+                self._pending = (trial, following, speed)
+                self._connections = following
+                self._notify_locked(trial, following, speed)
+                return following
+
+            # The trial did not help: restore the last known good target and
+            # leave a full cooldown before trying another increase.
+            self._connections = previous
+            self._pending = None
+            self._baseline = None
+            self._cooldown_until = now + self.cooldown
+            self._last_bytes = None
+            self._notify_locked(trial, previous, speed)
+            return previous
+
+    def on_error(self, kind: str, now: float | None = None) -> int:
+        if kind not in ("reset", "429"):
+            return self.connections
+        with self._lock:
+            now = self._clock() if now is None else float(now)
+            if now < self._cooldown_until:
+                return self._connections
+            old = self._connections
+            new = max(1, int(old * 0.75))
+            if new == old and old > 1:
+                new = old - 1
+            self._connections = new
+            self._pending = None
+            self._baseline = None
+            self._cooldown_until = now + self.cooldown
+            self._last_sample = now
+            self._last_bytes = None
+            self._notify_locked(old, new, 0.0)
+            return new
 
 
 class RateLimiter:
@@ -165,6 +313,8 @@ class Engine:
         self._runners: dict = {}
         self._file_busy: set = set()
         self._busy_lock = threading.Lock()
+        self._jobs: set = set()
+        self._jobs_lock = threading.Lock()
         self.limiter = RateLimiter()
         self._closing = False
         self._closing_event = threading.Event()
@@ -174,7 +324,7 @@ class Engine:
         except Exception:
             initial_cfg = {}
         self.connection_limiter = ConnectionLimiter(
-            initial_cfg.get("max_connections", 12))
+            initial_cfg.get("max_connections", 32))
         # Backwards-compatible name for callers which inspected the old
         # per-runner semaphore; it is now genuinely process-wide.
         self.sem = self.connection_limiter
@@ -191,11 +341,44 @@ class Engine:
         self._shutdown_thread = None
 
     # ------------------------------------------------------------- plumbing
-    def _log(self, msg: str) -> None:
+    def _log(self, msg: str, level: str = "info", **context) -> None:
+        """Emit a structured record, retaining the legacy string callback."""
+        record = {"message": str(msg), "level": level,
+                  "timestamp": time.strftime("%H:%M:%S")}
+        record.update(context)
+        record_cb = self.events.get("log_record")
+        if record_cb:
+            try:
+                record_cb(record)
+                return
+            except Exception:
+                # Preserve the legacy callback if a UI record consumer is gone.
+                pass
         cb = self.events.get("log")
         if cb:
             try:
-                cb(f"[{time.strftime('%H:%M:%S')}] {msg}")
+                prefix = f"[{record['timestamp']}]"
+                if level != "info":
+                    prefix += f" [{level.upper()}]"
+                cb(prefix + " " + str(msg))
+            except Exception:
+                pass
+
+    def _register_job(self, job) -> None:
+        with self._jobs_lock:
+            self._jobs.add(job)
+
+    def _unregister_job(self, job) -> None:
+        with self._jobs_lock:
+            self._jobs.discard(job)
+
+    def cancel_task_io(self, task_id: str) -> None:
+        """Close active responses/sessions for one task without joining UI."""
+        with self._jobs_lock:
+            jobs = [job for job in self._jobs if job.task.id == task_id]
+        for job in jobs:
+            try:
+                job.cancel_io()
             except Exception:
                 pass
 
@@ -218,7 +401,7 @@ class Engine:
     def _sync_connection_limit(self) -> None:
         try:
             cfg = self.get_cfg() or {}
-            self.connection_limiter.set_limit(cfg.get("max_connections", 12))
+            self.connection_limiter.set_limit(cfg.get("max_connections", 32))
         except Exception:
             pass
 
@@ -234,7 +417,7 @@ class Engine:
         cfg = self.get_cfg()
         auth = requests.Session()
         plain = requests.Session()
-        pool_size = max(1, int(cfg.get("max_connections", 12) or 12))
+        pool_size = max(1, int(cfg.get("max_connections", 32) or 32))
         for session in (auth, plain):
             session.headers["User-Agent"] = USER_AGENT
             # Compressed Range responses can corrupt byte offsets.
@@ -346,6 +529,7 @@ class Engine:
         task.target_run = False
         task._conflict_answer = "skip"
         task._conflict_event.set()
+        self.cancel_task_io(task_id)
         self.save_queue()
         self._emit_queue()
         # Never join a runner on the Qt/UI thread.  Cleanup (including a large
@@ -398,6 +582,7 @@ class Engine:
             # ask_conflict clears this event before showing a new dialog.
             t._conflict_answer = "skip"
             t._conflict_event.set()
+        self.cancel_task_io(task_id)
         self.save_queue()
         self._emit_queue()
 
@@ -480,6 +665,7 @@ class Engine:
             t.target_run = False
             t._conflict_answer = "skip"
             t._conflict_event.set()
+            self.cancel_task_io(t.id)
         self._verify_stop.set()
 
         def finish() -> None:
@@ -511,6 +697,7 @@ class Engine:
                 self._sync_connection_limit()
                 max_par = max(1, int(cfg.get("max_parallel_tasks", 2) or 2))
                 window = in_schedule_window(cfg)
+                interrupted = []
                 with self.lock:
                     running = [t for t in self.tasks if t.state in ("Running", "Pausing")]
                     if window:
@@ -531,13 +718,18 @@ class Engine:
                                 t.state = "Paused"
                                 t.note = "outside_schedule"
                                 t.stop.set()
+                                interrupted.append(t)
                             elif t.state == "Running":
                                 t.note = "outside_schedule"
+                                if not t.stop.is_set():
+                                    interrupted.append(t)
                                 t.stop.set()
                     candidates = [t for t in self.tasks
                                   if t.state == "Waiting" and t.target_run
                                   and not t.stop.is_set()
                                   and len(running) < max_par]
+                for t in interrupted:
+                    self.cancel_task_io(t.id)
                 for t in candidates:
                     with self.lock:
                         if t.state != "Waiting" or not t.target_run or \
@@ -602,7 +794,7 @@ class Engine:
 
     # --------------------------------------------------------- sha verification
     def enqueue_verify(self, task: Task, spec: FileSpec, final_path: str) -> None:
-        if not self.get_cfg().get("verify_sha256", True) or not spec.sha256:
+        if not (self.get_cfg() or {}).get("verify_sha256", True) or not spec.sha256:
             return
         self._verify_q.put((task, spec, final_path))
 
@@ -692,6 +884,7 @@ class TaskRunner(threading.Thread):
         cfg: dict = {}
         failed: list = []
         paused = False
+        sessions = ()
         try:
             if not self._alive():
                 return
@@ -728,6 +921,7 @@ class TaskRunner(threading.Thread):
             eng._log("Starting %s: %d file(s), %.2f GB remaining"
                      % (task.repo_id, len(pending), task.remaining_bytes / (1024 ** 3)))
             auth, plain = eng.new_sessions()
+            sessions = (auth, plain)
             sem = eng.connection_limiter
             parallel_files = max(1, int(cfg.get("parallel_files", 3)))
             with ThreadPoolExecutor(max_workers=parallel_files) as pool:
@@ -757,6 +951,14 @@ class TaskRunner(threading.Thread):
             failed.append(f"{type(e).__name__}: {e}")
             eng._log("Runner error for %s: %s" % (task.repo_id, e))
         finally:
+            # Each runner owns these sessions.  Closing them here releases
+            # keep-alive sockets after the executor has waited for every job;
+            # Pause can also close them early through cancel_task_io().
+            for session in sessions:
+                try:
+                    session.close()
+                except Exception:
+                    pass
             try:
                 if self._alive():
                     preserve_terminal = task.state == "SpaceError" and not failed
@@ -828,6 +1030,12 @@ class FileJob:
         self._cdn_same_host = True
         self._chunk_size = 0
         self._fh = None
+        self._responses: set = set()
+        self._responses_lock = threading.Lock()
+        self._sessions = (auth, plain)
+        self._file_sem = None
+        self._tuner = None
+        self._range_ignored = None
 
     def _hash_name(self) -> str:
         import hashlib
@@ -841,6 +1049,48 @@ class FileJob:
 
     def _final_path(self) -> str:
         return fsutil.safe_join(self.task.dest_dir, self.spec.path)
+
+    @staticmethod
+    def _host(url: str) -> str:
+        return urlsplit(url or "").hostname or ""
+
+    def _log(self, msg: str, level: str = "info", **context) -> None:
+        context.setdefault("path", self.spec.path)
+        context.setdefault("host", self._host(self._cdn_url))
+        self.engine._log(msg, level, **context)
+
+    def _register_response(self, response) -> None:
+        if response is not None:
+            with self._responses_lock:
+                self._responses.add(response)
+
+    def _unregister_response(self, response) -> None:
+        if response is not None:
+            with self._responses_lock:
+                self._responses.discard(response)
+
+    def cancel_io(self) -> None:
+        """Interrupt active reads; the task stop event remains the source of truth."""
+        with self._responses_lock:
+            responses = list(self._responses)
+        for response in responses:
+            try:
+                response.close()
+            except Exception:
+                pass
+        # Sessions are created per task runner, so closing them cannot disrupt
+        # an unrelated task.  Fake/legacy sessions may not expose close().
+        seen = set()
+        for session in self._sessions:
+            if id(session) in seen:
+                continue
+            seen.add(id(session))
+            try:
+                close = getattr(session, "close", None)
+                if close:
+                    close()
+            except Exception:
+                pass
 
     def _resolve_url(self) -> str:
         client = self.engine.new_client()
@@ -864,11 +1114,20 @@ class FileJob:
             raise FileError("stopped")
 
     def _get_with_slot(self, session, url: str, **kwargs):
+        """Return a response while retaining its global connection slot.
+
+        The caller releases the slot in its response ``finally`` block.  This
+        matters for streaming responses: releasing after ``get()`` would allow
+        another request to exceed the configured connection cap while the
+        first response body is still being read.
+        """
         self._acquire_slot()
         try:
-            return session.get(url, **kwargs)
-        finally:
+            response = session.get(url, **kwargs)
+        except Exception:
             self.sem.release()
+            raise
+        return response
 
     @staticmethod
     def _same_host(old_url: str, new_url: str) -> bool:
@@ -883,11 +1142,17 @@ class FileJob:
             if self.stop.is_set():
                 raise FileError("stopped")
             response = None
+            slot = False
             action = None
             try:
                 response = self._get_with_slot(
                     self.auth, url, allow_redirects=False, stream=True,
-                    headers={"Accept-Encoding": "identity"}, timeout=(15, 60))
+                    headers={"Accept-Encoding": "identity"},
+                    timeout=RESOLVE_TIMEOUT)
+                slot = True
+                self._register_response(response)
+                if self.stop.is_set():
+                    raise FileError("stopped")
                 status = response.status_code
                 if status in (301, 302, 303, 307, 308):
                     loc = response.headers.get("Location", "")
@@ -909,13 +1174,18 @@ class FileJob:
             except FileError:
                 raise
             except Exception as e:
+                if self.stop.is_set():
+                    raise FileError("stopped") from e
                 action = ("retry", str(e))
             finally:
                 if response is not None:
+                    self._unregister_response(response)
                     try:
                         response.close()
                     except Exception:
                         pass
+                if slot:
+                    self.sem.release()
             if action and action[0] == "resolved":
                 return action[1]
             if action and action[0] == "wait":
@@ -923,7 +1193,7 @@ class FileJob:
                     raise FileError("stopped")
                 continue
             attempt += 1
-            self._sleep_backoff(attempt, action[1] if action else "network error")
+            self._sleep_backoff(attempt, action[1] if action else "network error", url)
 
     def _wait_retry_after(self, resp) -> bool:
         ra = resp.headers.get("Retry-After", "") if resp is not None else ""
@@ -938,18 +1208,37 @@ class FileJob:
             except Exception:
                 pass
         seconds = min(max(seconds, 1.0), 3600.0) + 1.0
-        self.engine._log("429 rate limited — waiting %.0fs (Retry-After)" % seconds)
+        host = self._host(getattr(resp, "url", "") or self._cdn_url)
+        self._log("429 rate limited on %s while downloading %s; waiting %.0fs"
+                  % (host or "unknown host", self.spec.path, seconds),
+                  level="warning", host=host, path=self.spec.path)
         return self.engine.limiter._wait(seconds, self.stop)
 
-    def _sleep_backoff(self, attempt: int, reason: str) -> bool:
+    def _sleep_backoff(self, attempt: int, reason: str, url: str = "") -> bool:
+        if self.stop.is_set():
+            return False
         delay = min(60.0, 5.0 * max(1, attempt))
-        if attempt == 1 or attempt % 3 == 0:
-            self.engine._log("network error (%s) — retrying in %.0fs (attempt %d)"
-                             % (str(reason)[:120], delay, attempt))
+        host = self._host(url or self._cdn_url)
+        safe_reason = _redact_log_text(reason)
+        if _is_reset_reason(reason):
+            message = ("connection reset by server/network on %s while downloading %s; "
+                       "retry %d in %.0fs")
+            message %= (host or "unknown host", self.spec.path, attempt, delay)
+        else:
+            message = ("network error on %s while downloading %s (%s); "
+                       "retry %d in %.0fs")
+            message %= (host or "unknown host", self.spec.path, safe_reason,
+                        attempt, delay)
+        self._log(message, level="warning", host=host, path=self.spec.path,
+                  attempt=attempt, reason=safe_reason)
         return self.engine.limiter._wait(delay, self.stop)
 
     def _set_resolved(self, resolved: tuple) -> None:
         self._cdn_url, self._etag, self._cdn_same_host = resolved
+        host = self._host(self._cdn_url)
+        if host:
+            self._log("resolved %s via %s" % (self.spec.path, host),
+                      host=host, path=self.spec.path)
 
     def _re_resolve(self, old_url: str) -> None:
         # Several chunk threads can see an expired signature together.  Only
@@ -966,14 +1255,19 @@ class FileJob:
             if key in self.engine._file_busy:
                 return "busy"
             self.engine._file_busy.add(key)
+        self.engine._register_job(self)
         try:
             return self._run_inner()
         finally:
+            self.engine._unregister_job(self)
             with self.engine._busy_lock:
                 self.engine._file_busy.discard(key)
 
     def _run_inner(self) -> str:
         eng, task, spec = self.engine, self.task, self.spec
+        if task.stop.is_set():
+            spec.state = "pending"
+            return "paused"
         final = self._final_path()
         part = self._part_path()
         state_path = self._state_path()
@@ -987,12 +1281,18 @@ class FileJob:
                 eng.enqueue_verify(task, spec, final)
                 return "completed"
             decision = eng.ask_conflict(task, spec, local)
+            if task.stop.is_set():
+                spec.state = "pending"
+                return "paused"
             spec.decided = decision
             if decision == "skip":
                 spec.state = "skipped"
                 eng._log("Skipped (kept existing): %s" % spec.path)
                 return "skipped"
             if decision == "rename_old":
+                if task.stop.is_set():
+                    spec.state = "pending"
+                    return "paused"
                 try:
                     old = fsutil.frename(final, final + ".old")
                     eng._log("Existing file kept as %s" % os.path.basename(old))
@@ -1001,10 +1301,19 @@ class FileJob:
                     spec.error = "cannot rename existing file: %s" % e
                     return "failed"
             else:
+                if task.stop.is_set():
+                    spec.state = "pending"
+                    return "paused"
                 fsutil.fremove(final)
 
         if spec.size <= 0:
+            if task.stop.is_set():
+                spec.state = "pending"
+                return "paused"
             fsutil.fmakedirs(os.path.dirname(final))
+            if task.stop.is_set():
+                spec.state = "pending"
+                return "paused"
             with fsutil.fopen(final, "wb"):
                 pass
             spec.state = "completed"
@@ -1060,15 +1369,21 @@ class FileJob:
         return chunks if expected == size else None
 
     # ------------------------------------------------------------------ chunks
-    def _download(self, part: str, state_path: str, final: str) -> str:
+    def _download(self, part: str, state_path: str, final: str,
+                  _force_no_range: bool = False) -> str:
         eng, task, spec = self.engine, self.task, self.spec
         cfg = eng.get_cfg() or {}
         configured_chunk = max(1, int(cfg.get("chunk_size_mb", 32))) * MB
         configured_chunk = max(configured_chunk, 256 * 1024)
+        self._range_ignored = threading.Event()
+        self._file_sem = None
+        self._tuner = None
 
         resolved = self._resolve()
         self._set_resolved(resolved)
         total, range_ok = self._probe(self._cdn_url, self._cdn_same_host)
+        if _force_no_range:
+            range_ok = False
         # _probe may have re-resolved an expired URL.
         if total and spec.size and total != spec.size:
             spec.size = total
@@ -1076,6 +1391,9 @@ class FileJob:
             spec.size = total
         if spec.size <= 0:
             raise FileError("server did not provide a file size")
+        if self.stop.is_set():
+            spec.state = "pending"
+            return "paused"
 
         part_valid = fsutil.fexists(part) and fsutil.fstat_size(part) == spec.size
         state = fsutil.read_json(state_path) if part_valid else {}
@@ -1114,7 +1432,13 @@ class FileJob:
         else:
             state = {"v": 2, "size": spec.size, "etag": self._etag,
                      "chunk_size": self._chunk_size, "chunks": chunks}
+        if self.stop.is_set():
+            spec.state = "pending"
+            return "paused"
         self._save_state(state_path, state, force=True)
+        if self.stop.is_set():
+            spec.state = "pending"
+            return "paused"
 
         if not part_valid:
             with fsutil.fopen(part, "wb") as f:
@@ -1123,8 +1447,33 @@ class FileJob:
         self._fh = fsutil.fopen(part, "r+b")
         errors: list = []
         idx = {"i": 0}
-        workers = 1 if not range_ok else max(
-            1, min(int(cfg.get("chunks_per_file", 4)), len(chunks)))
+        auto = bool(cfg.get("auto_connections", False)) and range_ok
+        max_per_file = max(1, int(cfg.get("max_connections_per_file", 32) or 1))
+        global_cap = max(1, int(cfg.get("max_connections", 32) or 1))
+        if auto:
+            initial = max(1, min(8, max_per_file, global_cap, len(chunks)))
+            max_workers = max(1, min(max_per_file, global_cap, len(chunks)))
+            self._file_sem = ConnectionLimiter(initial)
+
+            def auto_changed(old, new, speed):
+                if self._file_sem is not None:
+                    self._file_sem.set_limit(new)
+                eng._log(
+                    "auto-tune %s: connections %d -> %d (%.1f MB/s)"
+                    % (spec.path, old, new, speed / MB),
+                    level="info", path=spec.path, host=self._host(self._cdn_url))
+
+            self._tuner = AutoConnectionTuner(
+                initial=initial, max_connections=max_per_file,
+                global_limit=global_cap,
+                window=float(cfg.get("auto_connections_window", 6.0)),
+                threshold=float(cfg.get("auto_connections_threshold", 0.10)),
+                cooldown=float(cfg.get("auto_connections_cooldown", 40.0)),
+                on_change=auto_changed, initial_bytes=spec.done_bytes)
+            workers = max_workers
+        else:
+            workers = 1 if not range_ok else max(
+                1, min(int(cfg.get("chunks_per_file", 4)), len(chunks)))
         threads = []
         try:
             for _ in range(workers):
@@ -1133,16 +1482,53 @@ class FileJob:
                     args=(chunks, idx, self._fh, errors, range_ok), daemon=True)
                 threads.append(thread)
                 thread.start()
-            for thread in threads:
-                thread.join()
+            if self._tuner is not None:
+                while any(thread.is_alive() for thread in threads):
+                    time.sleep(0.2)
+                    with self._lock:
+                        done = spec.done_bytes
+                    self._tuner.set_global_limit(self.sem.limit)
+                    self._tuner.sample(done)
+                for thread in threads:
+                    thread.join()
+            else:
+                for thread in threads:
+                    thread.join()
         finally:
-            fsutil.fsync_file(self._fh)
+            sync_ok = True
             try:
-                self._fh.close()
-            except Exception:
-                pass
-            self._fh = None
-        self._save_state(state_path, state, force=True)
+                fsutil.fsync_file(self._fh)
+            except Exception as exc:
+                sync_ok = False
+                errors.append("fsync failed: %s" % exc)
+            finally:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+                self._fh = None
+        if (self._range_ignored.is_set() and range_ok and not _force_no_range
+                and not self.stop.is_set() and not errors):
+            # A server that ignores Range cannot safely resume arbitrary
+            # offsets.  Discard only this temporary part and retry once with a
+            # single full-file response; the destination is untouched.
+            fsutil.fremove(part)
+            fsutil.fremove(state_path)
+            spec.done_bytes = 0
+            for c in chunks:
+                c[2] = 0
+            with task._bytes_lock:
+                task._bytes_delta = 0
+            return self._download(part, state_path, final, _force_no_range=True)
+        if sync_ok:
+            # Persist the latest chunk counters, not the snapshot created
+            # before workers started.  A crash can resume behind the data, but
+            # must never claim unwritten bytes are complete.
+            with self._lock:
+                state = {"v": 2, "size": spec.size, "etag": self._etag,
+                         "chunk_size": self._chunk_size,
+                         "chunks": [list(c) for c in chunks]}
+            self._save_state(state_path, state, force=True)
 
         if self.stop.is_set():
             spec.state = "pending"
@@ -1174,13 +1560,18 @@ class FileJob:
             if self.stop.is_set():
                 raise FileError("stopped")
             response = None
+            slot = False
             action = None
             session = self.auth if same_host else self.plain
             try:
                 response = self._get_with_slot(
                     session, cdn_url, headers={
                         "Range": "bytes=0-0", "Accept-Encoding": "identity"},
-                    stream=True, timeout=(15, 60))
+                    stream=True, timeout=RESOLVE_TIMEOUT)
+                slot = True
+                self._register_response(response)
+                if self.stop.is_set():
+                    raise FileError("stopped")
                 status = response.status_code
                 if status == 206:
                     cr = response.headers.get("Content-Range", "")
@@ -1199,13 +1590,18 @@ class FileJob:
             except FileError:
                 raise
             except Exception as e:
+                if self.stop.is_set():
+                    raise FileError("stopped") from e
                 action = ("retry", str(e))
             finally:
                 if response is not None:
+                    self._unregister_response(response)
                     try:
                         response.close()
                     except Exception:
                         pass
+                if slot:
+                    self.sem.release()
             if action and action[0] == "wait":
                 if not self._wait_retry_after(action[1]):
                     raise FileError("stopped")
@@ -1218,7 +1614,7 @@ class FileJob:
                 cdn_url, same_host = self._cdn_url, self._cdn_same_host
                 continue
             attempt += 1
-            self._sleep_backoff(attempt, action[1] if action else "probe failed")
+            self._sleep_backoff(attempt, action[1] if action else "probe failed", cdn_url)
             if self.stop.is_set():
                 raise FileError("stopped")
 
@@ -1231,7 +1627,8 @@ class FileJob:
     def _chunk_worker(self, chunks, idx, fh, errors, range_ok) -> None:
         try:
             while True:
-                if self.stop.is_set() or errors:
+                if self.stop.is_set() or errors or (
+                        self._range_ignored is not None and self._range_ignored.is_set()):
                     return
                 ci = None
                 with self._lock:
@@ -1245,11 +1642,17 @@ class FileJob:
                 if ci is None:
                     return
                 self._download_chunk(chunks[ci], fh, errors, range_ok)
+        except RangeIgnored:
+            if self._range_ignored is not None:
+                self._range_ignored.set()
+            return
         except FileError as e:
-            if not self.stop.is_set():
+            if not self.stop.is_set() and not (
+                    self._range_ignored is not None and self._range_ignored.is_set()):
                 errors.append(str(e))
         except Exception as e:
-            if not self.stop.is_set():
+            if not self.stop.is_set() and not (
+                    self._range_ignored is not None and self._range_ignored.is_set()):
                 errors.append(f"{type(e).__name__}: {e}")
 
     def _download_chunk(self, c, fh, errors, range_ok) -> None:
@@ -1258,7 +1661,8 @@ class FileJob:
         attempt = 0
         resolve_failures = 0
         while pos <= end:
-            if self.stop.is_set() or errors:
+            if self.stop.is_set() or errors or (
+                    self._range_ignored is not None and self._range_ignored.is_set()):
                 return
             request_url = self._cdn_url
             session = self.auth if self._cdn_same_host else self.plain
@@ -1267,14 +1671,24 @@ class FileJob:
                 headers["Range"] = f"bytes={pos}-{end}"
             response = None
             slot = False
+            file_sem = self._file_sem
+            file_slot = False
             action = None
             try:
+                if file_sem is not None:
+                    file_sem.acquire(self.stop)
+                    file_slot = True
                 self._acquire_slot()
                 slot = True
                 response = session.get(request_url, headers=headers, stream=True,
-                                       timeout=(15, 120))
+                                       timeout=REQUEST_TIMEOUT)
+                self._register_response(response)
+                if self.stop.is_set():
+                    return
                 status = response.status_code
                 if status == 429:
+                    if self._tuner is not None:
+                        self._tuner.on_error("429")
                     action = ("wait", response)
                 elif status in (401, 403):
                     action = ("resolve", request_url)
@@ -1285,7 +1699,9 @@ class FileJob:
                         raise FileError("HTTP %d" % status)
                 elif status == 200 and range_ok and \
                         (pos != 0 or end != self.spec.size - 1):
-                    raise FileError("server ignored Range request")
+                    if self._range_ignored is not None:
+                        self._range_ignored.set()
+                    raise RangeIgnored("server ignored Range request")
                 else:
                     if status == 206:
                         cr = response.headers.get("Content-Range", "")
@@ -1294,27 +1710,31 @@ class FileJob:
                             raise IOError("unexpected Content-Range")
                     iterator = response.iter_content(self._read_block_size())
                     while True:
+                        if self.stop.is_set() or errors or (
+                                self._range_ignored is not None and self._range_ignored.is_set()):
+                            return
                         try:
                             block = next(iterator)
                         except StopIteration:
                             break
                         if not block:
                             continue
-                        # Release the global slot during local disk/limiter
-                        # work.  Retry/backoff sleeps are outside it as well.
-                        self.sem.release()
-                        slot = False
-                        if self.stop.is_set() or errors:
+                        # Keep both slots for the lifetime of this streaming
+                        # response.  Retry/backoff sleeps happen only after the
+                        # finally block has released them.
+                        if self.stop.is_set() or errors or (
+                                self._range_ignored is not None and self._range_ignored.is_set()):
                             return
                         n = len(block)
                         if pos + n > end + 1:
                             n = end + 1 - pos
                             block = block[:n]
                         if n <= 0:
-                            self._acquire_slot()
-                            slot = True
                             continue
                         if not self.engine.limiter.acquire(n, self.stop):
+                            return
+                        if self.stop.is_set() or errors or (
+                                self._range_ignored is not None and self._range_ignored.is_set()):
                             return
                         with self._wlock:
                             fh.seek(pos)
@@ -1326,8 +1746,6 @@ class FileJob:
                                 self.spec.done_bytes + n, self.spec.size)
                         self.task.add_bytes(n)
                         self._maybe_save_state()
-                        self._acquire_slot()
-                        slot = True
                     if pos > end:
                         action = ("done", None)
                     else:
@@ -1337,16 +1755,28 @@ class FileJob:
                     return
                 raise
             except Exception as e:
-                action = ("retry", str(e))
+                if self.stop.is_set() or errors or (
+                        self._range_ignored is not None and self._range_ignored.is_set()):
+                    return
+                reason = str(e)
+                if self._tuner is not None and _is_reset_reason(reason):
+                    self._tuner.on_error("reset")
+                action = ("retry", reason)
             finally:
                 if response is not None:
+                    self._unregister_response(response)
                     try:
                         response.close()
                     except Exception:
                         pass
                 if slot:
                     self.sem.release()
+                if file_slot:
+                    file_sem.release()
 
+            if self.stop.is_set() or errors or (
+                    self._range_ignored is not None and self._range_ignored.is_set()):
+                return
             if not action:
                 continue
             kind = action[0]
@@ -1366,12 +1796,12 @@ class FileJob:
                 self._re_resolve(request_url)
                 continue
             attempt += 1
-            self._sleep_backoff(attempt, action[1])
+            self._sleep_backoff(attempt, action[1], request_url)
             if self.stop.is_set():
                 return
 
     def _maybe_save_state(self, force: bool = False) -> None:
-        if not force and time.time() - self._last_state_save < 2.0:
+        if not force and time.time() - self._last_state_save < STATE_SAVE_INTERVAL:
             return
         self._last_state_save = time.time()
         with self._lock:
@@ -1379,15 +1809,17 @@ class FileJob:
         state = {"v": 2, "size": self.spec.size, "etag": self._etag,
                  "chunk_size": self._chunk_size, "chunks": chunks}
         try:
-            # Hold the write lock through fsync + state replacement.  Thus a
-            # power loss can leave state behind the data, never ahead of it.
-            with self._wlock:
-                with self._state_lock:
-                    if self._fh is not None:
-                        fsutil.fsync_file(self._fh)
-                    fsutil.atomic_write_json(self._state_path(), state)
+            # A chunk counter is advanced only after its write completes.  If
+            # another worker writes after this snapshot, the JSON can only be
+            # behind that write (safe), never ahead of it.  Therefore fsync can
+            # run without holding the disk write lock and stalling other workers.
+            with self._state_lock:
+                if self._fh is not None:
+                    fsutil.fsync_file(self._fh)
+                fsutil.atomic_write_json(self._state_path(), state)
         except Exception as e:
-            self.engine._log("Could not save resume state: %s" % e)
+            self.engine._log("Could not save resume state: %s" % e,
+                             level="warning", path=self.spec.path)
 
     def _save_state(self, state_path: str, state: dict, force: bool = False) -> None:
         try:

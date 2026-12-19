@@ -45,9 +45,11 @@ def _fit_color(level: str) -> str:
             "red": theme.COLOR_RED}.get(level, "")
 
 
-def _fit_text(level: str, badge: str) -> str:
+def _fit_text(level: str, badge: str, warning: str = "") -> str:
     txt = {"green": i18n.tr("fit_green"), "yellow": i18n.tr("fit_yellow"),
            "red": i18n.tr("fit_red")}.get(level, "")
+    if warning == "low_free_ram":
+        txt += " " + i18n.tr("fit_warning_low_ram")
     badges = []
     if badge == "best":
         badges.append(i18n.tr("badge_best"))
@@ -94,6 +96,7 @@ class RawFileTreePanel(QTreeWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setLayoutDirection(Qt.LeftToRight)
         self.setColumnCount(2)
         self.setHeaderLabels(["", ""])
         self.setItemDelegate(CheckDelegate(self))
@@ -119,7 +122,7 @@ class RawFileTreePanel(QTreeWidget):
         The tree is built from the real file paths; groups are only used to
         attach each file to its quant group (for picker sync)."""
         repo_item = QTreeWidgetItem()
-        repo_item.setText(0, title)
+        repo_item.setText(0, theme.ltr_isolate(title))
         repo_item.setData(0, ROLE_KIND, "repo")
         repo_item.setData(0, ROLE_META, {"repo_key": repo_key, "info": info})
         repo_item.setFlags(Qt.ItemFlag.ItemIsEnabled |
@@ -151,7 +154,7 @@ class RawFileTreePanel(QTreeWidget):
             dpath = "/".join(parts[:depth + 1])
             if dpath not in dirs:
                 folder = QTreeWidgetItem(parent)
-                folder.setText(0, parts[depth])
+                folder.setText(0, theme.ltr_isolate(parts[depth]))
                 folder.setData(0, ROLE_KIND, "folder")
                 folder.setData(0, ROLE_META,
                                {"repo_key": repo_key, "dirpath": dpath})
@@ -161,7 +164,7 @@ class RawFileTreePanel(QTreeWidget):
                 dirs[dpath] = folder
             parent = dirs[dpath]
         leaf = QTreeWidgetItem(parent)
-        leaf.setText(0, parts[-1])
+        leaf.setText(0, theme.ltr_isolate(parts[-1]))
         leaf.setData(0, ROLE_KIND, "file")
         leaf.setData(0, ROLE_META,
                      {"repo_key": repo_key, "path": f["path"],
@@ -346,6 +349,7 @@ class PickerTree(QTreeWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setLayoutDirection(Qt.LeftToRight)
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select) and \
@@ -372,8 +376,10 @@ class QuantPickerPanel(QWidget):
         top = QHBoxLayout()
         self.lbl_repo = QLabel()
         self.repo_combo = QComboBox()
+        self.repo_combo.setLayoutDirection(Qt.LeftToRight)
         self.lbl_scope = QLabel()
         self.scope_combo = QComboBox()
+        self.scope_combo.setLayoutDirection(Qt.LeftToRight)
         top.addWidget(self.lbl_repo)
         top.addWidget(self.repo_combo, 1)
         top.addWidget(self.lbl_scope)
@@ -539,7 +545,7 @@ class QuantPickerPanel(QWidget):
         with QSignalBlocker(self.repo_combo):
             self.repo_combo.clear()
             for rk, p in self._payloads.items():
-                self.repo_combo.addItem(p["title"], rk)
+                self.repo_combo.addItem(theme.ltr_isolate(p["title"]), rk)
             idx = list(self._payloads).index(self._current_repo) \
                 if self._current_repo in self._payloads else 0
             self.repo_combo.setCurrentIndex(idx)
@@ -566,27 +572,30 @@ class QuantPickerPanel(QWidget):
             self.scope_combo.clear()
             for s in scopes:
                 self.scope_combo.addItem(
-                    i18n.tr("scope_root") if s == "" else s, s)
+                    i18n.tr("scope_root") if s == "" else theme.ltr_isolate(s), s)
             if self._current_scope not in scopes:
                 self._current_scope = scopes[0] if scopes else ""
             idx = scopes.index(self._current_scope) \
                 if self._current_scope in scopes else 0
             self.scope_combo.setCurrentIndex(idx)
 
-        rows = [g for g in groups if g.get("scope", "") == self._current_scope]
+        rows = [g for g in groups
+                if g.get("scope", "") == self._current_scope
+                and g.get("kind") in ("quant", "mmproj", "lora", "other")]
         rows.sort(key=lambda g: (
             {"quant": 0, "lora": 1, "mmproj": 2, "other": 3}.get(g["kind"], 4),
             -g.get("rank", 0), -g["size"], g["base_label"]))
         for g in rows:
             row = QTreeWidgetItem()
-            row.setText(0, g["base_label"])
+            row.setText(0, theme.ltr_isolate(g["base_label"]))
             n = len(g["files"])
             row.setText(1, f"{i18n.fmt_size(g['size'])}  •  "
                            f"{i18n.tr('n_files', n=n)}")
             meta = {"repo_key": self._current_repo,
                     "group_key": g["group_key"], "scope": g.get("scope", ""),
                     "kind": g["kind"], "label": g["base_label"],
-                    "fit": (g.get("fit_level", ""), g.get("badge", ""))}
+                    "fit": (g.get("fit_level", ""), g.get("badge", "")),
+                    "warning": g.get("fit_warning", "")}
             row.setData(0, ROLE_META, meta)
             row.setData(0, ROLE_KIND, "group")
             row.setFlags(Qt.ItemFlag.ItemIsEnabled |
@@ -610,7 +619,7 @@ class QuantPickerPanel(QWidget):
         for row in self._rows.values():
             meta = row.data(0, ROLE_META) or {}
             level, badge = meta.get("fit", ("", ""))
-            row.setText(2, _fit_text(level, badge))
+            row.setText(2, _fit_text(level, badge, meta.get("warning", "")))
 
     def _refresh_fit_column(self) -> None:
         self._render_fit_rows()
@@ -727,6 +736,7 @@ class DownloadFilesView(QWidget):
 class QueuePanel(QTreeWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setLayoutDirection(Qt.LeftToRight)
         self.setColumnCount(7)
         self.setHeaderLabels(["", "", "", "", "", "", ""])
         self.setAlternatingRowColors(True)
@@ -757,7 +767,7 @@ class QueuePanel(QTreeWidget):
             for t in tasks:
                 item = QTreeWidgetItem()
                 item.setData(0, ROLE_META, {"task_id": t.id})
-                item.setText(0, f"{t.repo_id}  ({t.revision})")
+                item.setText(0, theme.ltr_isolate(f"{t.repo_id}  ({t.revision})"))
                 item.setText(1, str(len(t.files)))
                 item.setText(2, i18n.fmt_size(t.total_size))
                 item.setText(3, f"{t.progress:.1f}%")
@@ -769,7 +779,7 @@ class QueuePanel(QTreeWidget):
                 self._task_rows[t.id] = item
                 for f in t.files:
                     child = QTreeWidgetItem()
-                    child.setText(0, "    " + f.path)
+                    child.setText(0, "    " + theme.ltr_isolate(f.path))
                     child.setText(1, "")
                     child.setText(2, i18n.fmt_size(f.size))
                     child.setText(3, f"{f.progress:.0f}%")
@@ -818,7 +828,7 @@ class QueuePanel(QTreeWidget):
         if note == "outside_schedule":
             base += " • " + i18n.tr("note_outside_schedule")
         if err and state in ("Failed", "SpaceError"):
-            base += "\n" + err
+            base += "\n" + theme.ltr_isolate(err)
         return base
 
     def file_state_text(self, f) -> str:
@@ -881,7 +891,9 @@ class SearchPanel(QWidget):
         top.addWidget(self.btn)
         lay.addLayout(top)
 
+        self.query.setLayoutDirection(Qt.LeftToRight)
         self.results = QTreeWidget()
+        self.results.setLayoutDirection(Qt.LeftToRight)
         self.results.setColumnCount(5)
         self.results.setHeaderLabels([
             i18n.tr("repo"), i18n.tr("col_downloads"), i18n.tr("col_likes"),
@@ -930,7 +942,7 @@ class SearchPanel(QWidget):
         self.results.clear()
         for m in results:
             item = QTreeWidgetItem()
-            item.setText(0, m["id"])
+            item.setText(0, theme.ltr_isolate(m["id"]))
             item.setText(1, f"{m.get('downloads', 0):,}")
             item.setText(2, f"{m.get('likes', 0):,}")
             item.setText(3, m.get("license", "") or "-")

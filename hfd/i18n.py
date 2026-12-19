@@ -123,6 +123,8 @@ _EN = {
     "conn_ok": "Connection OK.",
     "conn_fail": "Connection failed: {err}",
     "max_connections": "Max total connections",
+    "max_connections_per_file": "Max connections per file",
+    "auto_connections": "Tune connections automatically for each file",
     "parallel_files": "Files in parallel",
     "chunks_per_file": "Connections per file",
     "chunk_size": "Chunk size (MB)",
@@ -180,6 +182,13 @@ _EN = {
     "no": "No",
     "ok": "OK",
     "stop_shutdown": "Cancel",
+    "log_hint": "Download activity and warnings",
+    "log_filter": "Filter (text or level)",
+    "log_copy": "Copy visible log",
+    "log_clear": "Clear log",
+    "log_save": "Save log...",
+    "log_save_failed": "Could not save log: {err}",
+    "fit_warning_low_ram": "(current free RAM is low; offloading may require freeing RAM or using disk)",
 }
 
 
@@ -223,7 +232,8 @@ _FA = {
     "legend": "سبز: کامل در حافظه جا می‌شود — زرد: با offloading اجرا می‌شود — قرمز: فقط با برنامه‌های خاصی که SSD را به‌جای RAM استفاده می‌کنند (mmap) و بسیار کند است",
     "fit_green": "کامل در حافظه جا می‌شود (سریع)",
     "fit_yellow": "با offloading بین GPU و RAM اجرا می‌شود (متوسط)",
-    "fit_red": "در VRAM+RAM جا نمی‌شود — فقط با برنامه‌های خاصی که SSD را به‌جای RAM استفاده می‌کنند (mmap) قابل اجراست و بسیار کند خواهد بود",
+    "fit_red": "در VRAM+RAM جا نمی‌شود",
+    "fit_warning_low_ram": "(RAM آزاد فعلی کم است؛ offloading ممکن است به آزادسازی RAM یا دیسک نیاز داشته باشد)",
     "raw_tree": "فایل‌های ریپو",
     "quant_picker": "انتخابگر کوانتایز (پیشنهادی)",
     "repo_label": "ریپو:",
@@ -287,6 +297,8 @@ _FA = {
     "conn_ok": "اتصال برقرار است.",
     "conn_fail": "اتصال ناموفق: {err}",
     "max_connections": "سقف کل اتصال‌ها",
+    "max_connections_per_file": "حداکثر اتصال برای هر فایل",
+    "auto_connections": "تنظیم خودکار تعداد اتصال برای هر فایل",
     "parallel_files": "تعداد فایل هم‌زمان",
     "chunks_per_file": "اتصال برای هر فایل",
     "chunk_size": "اندازه‌ی قطعه (مگابایت)",
@@ -344,6 +356,12 @@ _FA = {
     "no": "خیر",
     "ok": "باشه",
     "stop_shutdown": "لغو",
+    "log_hint": "فعّالیت و اخطار دانلودها",
+    "log_filter": "پالایش متن یا سطح لاگ",
+    "log_copy": "کپی لاگ فیلترشده",
+    "log_clear": "پاک کردن لاگ",
+    "log_save": "ذخیره لاگ...",
+    "log_save_failed": "ذخیره لاگ ناموفق بود: {err}",
 }
 
 

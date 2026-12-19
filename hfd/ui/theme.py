@@ -12,7 +12,7 @@ import os
 from .. import config
 
 QSS = """
-* { font-family: 'Vazirmatn', 'Segoe UI', 'Tahoma'; font-size: 10pt; color: #e8eaed; }
+* { font-size: 10pt; color: #e8eaed; }
 QMainWindow, QDialog, QWidget { background: #16181d; }
 QWidget:disabled { color: #6b7078; }
 
@@ -117,36 +117,91 @@ QSystemTrayIcon { width: 22px; height: 22px; }
 
 def _load_font(app) -> None:
     try:
-        from PySide6.QtGui import QFontDatabase
-        fonts_dir = os.path.join(config.resource_dir(), "fonts")
-        loaded = False
-        if os.path.isdir(fonts_dir):
-            for name in ("Vazirmatn-Regular.ttf", "Vazirmatn-Bold.ttf"):
-                p = os.path.join(fonts_dir, name)
-                if os.path.exists(p):
-                    QFontDatabase.addApplicationFont(p)
-                    loaded = True
-        from PySide6.QtGui import QFont
-        if loaded:
-            app.setFont(QFont("Vazirmatn", 10))
-        else:
-            fams = QFontDatabase.families()
-            for cand in ("Vazirmatn", "IRANSans", "Segoe UI", "Tahoma"):
-                if cand in fams:
-                    app.setFont(QFont(cand, 10))
-                    break
+        from PySide6.QtGui import QFont, QFontDatabase
     except Exception:
+        return
+
+    families = []
+    try:
+        fonts_dir = os.path.join(config.resource_dir(), "fonts")
+        if os.path.isdir(fonts_dir):
+            names = [name for name in os.listdir(fonts_dir)
+                     if name.lower().endswith((".ttf", ".otf"))]
+            # Load the regular Vazirmatn face first; loading Bold first can
+            # otherwise make every label bold merely because of sort order.
+            names.sort(key=lambda name: (
+                "vazirmatn" not in name.lower(),
+                "regular" not in name.lower(), name.lower()))
+            for name in names:
+                try:
+                    font_id = QFontDatabase.addApplicationFont(
+                        os.path.join(fonts_dir, name))
+                    if font_id >= 0:
+                        families.extend(
+                            QFontDatabase.applicationFontFamilies(font_id))
+                except Exception:
+                    # One optional/broken font must not block the others.
+                    continue
+    except Exception:
+        families = []
+
+    if families:
+        try:
+            family = next((name for name in families
+                           if name.lower() == "vazirmatn"), families[0])
+            app.setFont(QFont(family, 10))
+            return
+        except Exception:
+            pass
+
+    try:
+        fams = QFontDatabase.families()
+        for cand in ("Vazirmatn", "IRANSans", "Tahoma", "Segoe UI"):
+            if cand in fams:
+                app.setFont(QFont(cand, 10))
+                break
+    except Exception:
+        # A missing/broken optional font must never prevent the UI opening.
         pass
+
+
+def ltr_isolate(value) -> str:
+    """Keep filenames, repo ids and technical values in logical LTR order."""
+    return "\u2066" + str(value) + "\u2069"
+
+
+def set_widget_direction(widget, language: str) -> None:
+    """Right-align Persian labels without reversing the application's layout."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+    rtl = language == "fa"
+    widget.setLayoutDirection(Qt.RightToLeft if rtl else Qt.LeftToRight)
+    if isinstance(widget, QLabel):
+        widget.setAlignment((Qt.AlignRight if rtl else Qt.AlignLeft) |
+                            Qt.AlignVCenter)
+
+
+def apply_text_direction(root, language: str) -> None:
+    """Apply direction to translated labels/buttons, never file trees/inputs."""
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+    from PySide6.QtCore import Qt
+    # Preserve the application's Persian RTL layout.  Technical widgets opt
+    # into LTR individually so paths and identifiers are not reordered.
+    root.setLayoutDirection(Qt.RightToLeft if language == "fa" else Qt.LeftToRight)
+    widgets = []
+    widgets.extend(root.findChildren(QLabel))
+    widgets.extend(root.findChildren(QAbstractButton))
+    for widget in widgets:
+        if widget.property("hfd_ltr"):
+            continue
+        set_widget_direction(widget, language)
 
 
 def apply_theme(app, language: str = "fa") -> None:
     from PySide6.QtCore import Qt
     app.setStyleSheet(QSS)
     _load_font(app)
-    if language == "fa":
-        app.setLayoutDirection(Qt.RightToLeft)
-    else:
-        app.setLayoutDirection(Qt.LeftToRight)
+    app.setLayoutDirection(Qt.RightToLeft if language == "fa" else Qt.LeftToRight)
 
 
 # fit colours
