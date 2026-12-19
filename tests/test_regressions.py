@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from hfd import config, fsutil, linkparse, quant, security
-from hfd.engine import ConnectionLimiter, Engine, FileJob
+from hfd.engine import AutoConnectionTuner, ConnectionLimiter, Engine, FileJob
 from hfd.hardware import Gpu, Hardware
 from hfd.tasks import FileSpec, Task
 
@@ -391,6 +391,78 @@ def test_429_releases_connection_slot_before_retry_wait(tmp_path):
     assert observed == [0]
     assert job.spec.chunks[0][2] == len(DATA)
     assert open(part, "rb").read() == DATA
+    eng.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["resolve", "probe"])
+@pytest.mark.parametrize("kind", ["reset", "429"])
+def test_early_connection_errors_notify_shared_tuner(tmp_path, phase, kind):
+    class ScriptedSession:
+        def __init__(self, items):
+            self.items = list(items)
+            self.calls = 0
+
+        def get(self, _url, **_kwargs):
+            self.calls += 1
+            item = self.items.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    if kind == "reset":
+        first = OSError("[WinError 10054] connection reset by peer")
+    else:
+        first = FakeResponse(429, headers={"Retry-After": "0"})
+    if phase == "resolve":
+        second = FakeResponse(302, headers={
+            "Location": "http://cdn.test/file.bin", "ETag": "x"})
+    else:
+        second = FakeResponse(206, headers={"Content-Range": "bytes 0-0/1"})
+    session = ScriptedSession([first, second])
+    sem = ConnectionLimiter(1)
+    task_sem = ConnectionLimiter(4)
+    changes = []
+
+    def changed(old, new, _speed):
+        changes.append((old, new))
+        task_sem.set_limit(new)
+
+    class RecordingTuner(AutoConnectionTuner):
+        def __init__(self):
+            self.errors = []
+            super().__init__(initial=4, max_connections=8, global_limit=4,
+                             window=6, cooldown=0, clock=lambda: 0,
+                             on_change=changed)
+
+        def on_error(self, kind, now=None):
+            self.errors.append(kind)
+            return super().on_error(kind, now=0)
+
+    eng, _task, job = bare_job(tmp_path, session, sem)
+    tuner = RecordingTuner()
+    job._shared_tuner = tuner
+    job._task_sem = task_sem
+    job._resolve_url = lambda: "http://hf.test/resolve/file.bin"
+    released_during_wait = []
+
+    def backoff(*_args):
+        released_during_wait.append(sem.active)
+        return True
+
+    job._sleep_backoff = backoff
+    job._wait_retry_after = lambda _response: backoff()
+
+    if phase == "resolve":
+        assert job._resolve()[0] == "http://cdn.test/file.bin"
+    else:
+        assert job._probe("http://cdn.test/file.bin", False) == (1, True)
+    assert session.calls == 2
+    assert tuner.errors == [kind]
+    assert tuner.connections == 3
+    assert task_sem.limit == 3
+    assert changes == [(4, 3)]
+    assert released_during_wait == [0]
+    assert sem.active == 0
     eng.shutdown()
 
 

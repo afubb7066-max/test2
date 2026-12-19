@@ -161,17 +161,30 @@ def test_gguf_standard_aliases_and_moe_fit_guidance():
         "llm.context_length": (4, 8192),
         "llm.expert_count": (4, 8),
     })
-    info = gguf.parse_gguf_metadata(prefix)
-    assert info["moe"] is True
-    assert info["context_tokens"] == 8192
-    per_token = gguf.kv_bytes_per_token(info)
-    fi = FitInput(vram_gb=8, ram_free_gb=3.5, ram_total_gb=32,
-                  has_gpu=True, context_tokens=4096, kv_per_b=99,
-                  params_b=100, active_b=3, kv_bytes_per_token=per_token)
+    payload = prefix + b"tensor-data"
+    calls = []
+
+    class Client:
+        def read_range(self, _repo_id, _filename, **kwargs):
+            calls.append((kwargs["start"], kwargs["end"]))
+            return payload[kwargs["start"]:kwargs["end"] + 1]
+
     group = {"kind": "quant", "label": "Q4_K_M", "base_label": "Q4_K_M",
              "rank": 64, "size": 20 * 1024 ** 3, "scope": "",
-             "gguf_metadata": info, "kv_bytes_per_token": per_token,
-             "moe": True}
+             "files": [{"path": "model-Q4_K_M.gguf", "size": len(payload)}]}
+    gguf.attach_gguf_metadata([group], Client(), "o/r")
+    assert len(calls) == 1
+    info = group["gguf_metadata"]
+    assert info["moe"] is True
+    assert info["context_tokens"] == 8192
+    per_token = group["kv_bytes_per_token"]
+    assert per_token == gguf.kv_bytes_per_token(info)
+
+    # Do not inject kv_bytes_per_token into FitInput: annotate_groups must
+    # obtain it from the metadata attached by the Range reader.
+    fi = FitInput(vram_gb=8, ram_free_gb=3.5, ram_total_gb=32,
+                  has_gpu=True, context_tokens=4096, kv_per_b=99,
+                  params_b=100, active_b=3)
     annotated = annotate_groups([group], fi, "dense-name-without-moe-marker")[0]
     expected_gb = per_token * 4096 / (1024 ** 3)
     assert annotated["kv_gb"] == pytest.approx(expected_gb)

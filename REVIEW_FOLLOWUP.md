@@ -19,6 +19,9 @@ Windows GUI session has been tested.
 3. **Connection tuning:** one tuner and one connection limiter are shared by
    all files in a `TaskRunner`, and samples use aggregate `task.done_bytes`.
    Automatic tuning is bypassed whenever `speed_limit_mbps` is positive.
+   Reset and 429 responses during URL resolution and Range probing are also
+   reported to that shared tuner, so an early failure can reduce the task
+   connection target before chunk workers start.
    The old per-file ceiling setting is migrated to the task-wide setting.
 4. **GGUF KV estimate:** `hfd/gguf.py` reads bounded GGUF header/metadata
    prefixes with Range requests. It accepts `n_layer`, `n_head_kv`,
@@ -72,8 +75,8 @@ download speed.
 
 The offline suite covers the new parser, shared/parallel GGUF metadata reads,
 Range credential handling, SHA state and restart recovery, large-file skipping,
-tuner/limiter interaction, no-progress writes, MoE fit guidance, font files and
-log filtering. GUI behavior and real
-Hugging Face network behavior remain unverified in this environment; the Qt
+early resolve/probe tuner notification and tuner/limiter interaction,
+no-progress writes, MoE fit guidance, font files and log filtering. GUI behavior
+and real Hugging Face network behavior remain unverified in this environment; the Qt
 smoke tests (including verification-only row updates) are skipped here because
 `libGL.so.1` is unavailable.
